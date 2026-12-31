@@ -1,0 +1,522 @@
+"""Run with python bot.py or use python bot.py --check for a read-only preflight."""
+
+import argparse
+import asyncio
+import io
+import logging
+import os
+import sqlite3
+import time
+from contextlib import suppress
+from pathlib import Path
+
+import aiohttp
+import discord
+from discord import app_commands
+from dotenv import load_dotenv
+
+from gateway import Gateway, Problem, api_base, port_set
+from leases import BASE_COST, Book, Lease, Service
+from review import ACTIONS, PLAN, Review, report
+
+LOG = logging.getLogger("zenx")
+DEFAULT_URL = "https://zenx-ip.vampirenodes.in/"
+PAGE_SIZE = 8
+
+
+def required(key: str) -> str:
+    value = os.getenv(key, "").strip()
+    if not value or value.startswith("replace_"):
+        raise Problem(f"Set {key} in .env.")
+    return value
+
+
+def lease_embed(lease: Lease, title: str) -> discord.Embed:
+    card = discord.Embed(title=title, colour=0x1AB598)
+    card.add_field(name="Public IPv4", value=lease.ip or "See dashboard")
+    card.add_field(name="Assigned to", value=f"<@{lease.owner}>")
+    card.add_field(name="Lease ID", value=f"`{lease.ref}`")
+    card.add_field(
+        name=f"{len(port_set(lease.ports))} public ports", value=f"`{lease.ports}`", inline=False
+    )
+    card.add_field(name="Expires", value=f"<t:{lease.expires}:F> · <t:{lease.expires}:R>", inline=False)
+    card.set_footer(text=f"ZenX IP  •  {lease.name}")
+    return card
+
+
+def private_setup(row: Lease, command: str) -> tuple[discord.Embed, list[discord.File]]:
+    card = lease_embed(row, "Your VPS connection")
+    files = []
+    if not command.strip():
+        card.description = (
+            f"Open **Connect** for `{row.name}` in the gateway dashboard to get the setup command."
+        )
+    elif len(command) <= 990 and "```" not in command:
+        card.add_field(name="Run on the target Linux VPS", value=f"```sh\n{command}\n```", inline=False)
+    else:
+        files.append(discord.File(io.BytesIO(command.encode()), filename="private-install.txt"))
+        card.description = "Run the command from the attached file on the target Linux VPS."
+    if command:
+        card.set_footer(text="Keep the install command private. It contains the VPS token.")
+    return card, files
+
+
+def show_leases(rows: list[Lease], page: int) -> discord.Embed:
+    total = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+    if not 1 <= page <= total:
+        raise Problem(f"Choose a page between 1 and {total}.")
+    card = discord.Embed(title="ZenX IP leases", colour=0x5865F2)
+    if not rows:
+        card.description = "No leases yet. Use /deploy for the next available group."
+    for row in rows[(page - 1) * PAGE_SIZE : page * PAGE_SIZE]:
+        if row.state == "held":
+            status = "Ended · verify tunnel closure before /release"
+        elif row.state == "pending":
+            status = "Unconfirmed · check the gateway"
+        elif row.updating:
+            status = "Verifying a port update"
+        elif row.expires <= time.time():
+            status = "Expired · removal pending, check logs"
+        else:
+            status = f"Expires <t:{row.expires}:R>"
+        ports = row.ports if len(row.ports) < 240 else row.ports[:230] + "…"
+        card.add_field(
+            name=f"{row.ref}  ·  {row.ip or row.name}",
+            value=f"<@{row.owner}> · {status}\n`{ports}`",
+            inline=False,
+        )
+    card.set_footer(text=f"Page {page} of {total}  •  {len(rows)} records")
+    return card
+
+
+class Bot(discord.Client):
+    def __init__(self, service: Service, guild_id: int, log_id: int):
+        super().__init__(
+            intents=discord.Intents(guilds=True), allowed_mentions=discord.AllowedMentions.none()
+        )
+        self.tree = app_commands.CommandTree(self)
+        self.guild = discord.Object(id=guild_id)
+        self.log_id = log_id
+        self.service = service
+        self.review_lock = asyncio.Lock()
+        self.register()
+
+    def require_staff(self, interaction: discord.Interaction, admin_only: bool = False):
+        if interaction.guild_id != self.guild.id:
+            raise Problem("Use this command on the configured server.")
+        if not interaction.permissions.administrator and (
+            admin_only or not self.service.book.is_staff(interaction.user.id)
+        ):
+            raise Problem(
+                "Only server administrators can do that."
+                if admin_only
+                else "This action requires an administrator or an authorized IPv4 agent."
+            )
+        return True
+
+    def staff_channel(self) -> discord.TextChannel:
+        channel = self.get_channel(self.log_id)
+        if not isinstance(channel, discord.TextChannel) or channel.guild.id != self.guild.id:
+            raise Problem("Cannot find the staff log channel. Check LOG_CHANNEL_ID and bot access.")
+        return channel
+
+    async def member(self, member_id: int) -> discord.Member:
+        guild = self.get_guild(self.guild.id)
+        if guild is None:
+            raise Problem("The configured server is unavailable.")
+        try:
+            member = await guild.fetch_member(member_id)
+        except discord.NotFound:
+            raise Problem(
+                "Only current members of the configured server can receive IPv4 service."
+            ) from None
+        if member.bot:
+            raise Problem("Select a human member.")
+        return member
+
+    async def publish_request(self, interaction: discord.Interaction, message: str):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if interaction.guild_id is not None or not isinstance(interaction.channel, discord.DMChannel):
+            raise Problem("Please send /req in a direct message to the bot.")
+        member = await self.member(interaction.user.id)
+        async with self.review_lock:
+            book = self.service.book
+            previous = book.request(member.id)
+            now = int(time.time())
+            if previous and now - previous[1] < 86400:
+                raise Problem("You already have a request in review. You can resend it after 24 hours.")
+            card = discord.Embed(title="IPv4 request", colour=0x5865F2)
+            card.add_field(name="Member", value=f"<@{member.id}> · `{member.id}`", inline=False)
+            card.add_field(
+                name="Message from member",
+                value=discord.utils.escape_markdown(discord.utils.escape_mentions(message))[:1000],
+                inline=False,
+            )
+            card.add_field(name="Plan", value=PLAN, inline=False)
+            card.add_field(name="Invites already spent", value=str(book.spent(member.id)))
+            current = next((r for r in book.all() if r.owner == member.id and r.state == "active"), None)
+            if current:
+                card.add_field(
+                    name="Current lease",
+                    value=f"{len(port_set(current.ports))} ports · ends <t:{current.expires}:R>",
+                )
+            card.set_footer(text="Check your invite tracker and enter the verified lifetime total.")
+            try:
+                post = await self.staff_channel().send(embed=card, view=Review(self))
+            except discord.HTTPException:
+                raise Problem("Couldn't reach the staff log. Please contact an administrator.") from None
+            book.open_request(member.id, post.id, now)
+        await interaction.edit_original_response(
+            content="Your request went to the server staff. Keep DMs open for their reply.\n\n" + PLAN
+        )
+
+    async def finish_request(self, member_id: int, text: str):
+        book = self.service.book
+        request = book.request(member_id)
+        if request:
+            book.close_request(member_id)
+        try:
+            channel = self.staff_channel()
+            if request:
+                try:
+                    await channel.get_partial_message(request[0]).edit(content=text, view=None)
+                    return
+                except discord.HTTPException:
+                    pass
+            await channel.send(text)
+        except (Problem, discord.HTTPException):
+            LOG.warning("Staff channel update failed. Check channel permissions.")
+
+    async def decline(self, interaction: discord.Interaction):
+        async with self.review_lock:
+            self.require_staff(interaction)
+            owner = self.service.book.requester(interaction.message.id)
+            await self.finish_request(owner, f"Declined by <@{interaction.user.id}> for <@{owner}>.")
+            notified = False
+            with suppress(Problem, discord.HTTPException):
+                target = await self.member(owner)
+                await target.send(
+                    "Staff declined your IPv4 request. Check the invite requirements with them."
+                )
+                notified = True
+            await interaction.edit_original_response(
+                content="Request declined."
+                if notified
+                else "Request declined. The member could not receive a DM."
+            )
+
+    async def approve(
+        self,
+        interaction: discord.Interaction,
+        action: str,
+        owner: int,
+        verified: int,
+        pairs: int = 1,
+        message_id: int | None = None,
+    ):
+        async with self.review_lock:
+            self.require_staff(interaction)
+            book = self.service.book
+            staff = interaction.user.id
+            if message_id is not None and (
+                interaction.channel_id != self.log_id or book.requester(message_id) != owner
+            ):
+                raise Problem("This request is no longer available.")
+            if owner == staff and not interaction.permissions.administrator:
+                raise Problem("Ask another agent or an administrator to verify your own invites.")
+            target = await self.member(owner)
+            cost = pairs if action == "addports" else BASE_COST
+            if not 1 <= cost <= 2500:
+                raise Problem("Choose between 1 and 2500 port pairs.")
+            self.service.credits(owner, verified, cost)
+            if action == "deploy" and any(
+                r.owner == owner and r.state in ("active", "pending") for r in book.all()
+            ):
+                raise Problem("There is already an allocation for this member. Check /leases.")
+            pending = None
+            if action == "deploy" and owner != staff:
+                try:
+                    pending = await target.send("Staff are preparing your ZenX IPv4 connection…")
+                except discord.HTTPException:
+                    raise Problem("The member can't receive DMs. No allocation was requested.") from None
+            command = ""
+            try:
+                if action == "deploy":
+                    row, command = await self.service.deploy(owner, staff, verified)
+                elif action == "addports":
+                    row = await self.service.addports(owner, verified, pairs)
+                elif action == "renew":
+                    row = await self.service.renew(owner, verified)
+                else:
+                    raise Problem("Unknown action.")
+            except Exception:
+                if pending is not None:
+                    with suppress(discord.HTTPException):
+                        await pending.edit(
+                            content="Setup is incomplete. Please contact your server administrator."
+                        )
+                raise
+
+            spent = book.spent(owner)
+            audit = (
+                f"**{ACTIONS[action]}** · <@{owner}> · approved by <@{staff}>\n"
+                f"Verified {verified} · charged {cost} · remaining {verified - spent} · "
+                f"{len(port_set(row.ports))} ports · ends <t:{row.expires}:R> · `{row.ref}`"
+            )
+            await self.finish_request(owner, audit)
+            card = lease_embed(
+                row,
+                {
+                    "deploy": "IPv4 assigned",
+                    "addports": "Ports added",
+                    "renew": "Renewed for 28 more days",
+                }[action],
+            )
+            card.description = (
+                f"Charged **{cost}** invite(s). **{verified - spent}** remaining from this total."
+            )
+            files = []
+            if action == "deploy":
+                private, files = private_setup(row, command)
+                if pending is None:
+                    await interaction.edit_original_response(embed=private, attachments=files)
+                    return
+                try:
+                    await pending.edit(content=None, embed=private, attachments=files)
+                except discord.HTTPException:
+                    card.description += "\nDM failed. The node exists. Use **Connect** in the dashboard."
+                else:
+                    card.description += (
+                        "\nSetup sent privately."
+                        if command
+                        else "\nUse **Connect** in the dashboard to supply the private command."
+                    )
+            elif owner != staff:
+                try:
+                    await target.send(embed=card)
+                except discord.HTTPException:
+                    card.description += "\nThe change succeeded, but the member could not receive a DM."
+            await interaction.edit_original_response(embed=card)
+
+    def register(self):
+        tree = self.tree
+        service = self.service
+
+        def server(name, description, admin_only=False):
+            def can_use(interaction):
+                try:
+                    return self.require_staff(interaction, admin_only)
+                except Problem as exc:
+                    raise app_commands.CheckFailure(str(exc)) from None
+
+            def register(callback):
+                if admin_only:
+                    callback = app_commands.default_permissions(administrator=True)(callback)
+                callback = app_commands.guild_only()(callback)
+                callback = app_commands.check(can_use)(callback)
+                return tree.command(name=name, description=description, guild=self.guild)(callback)
+
+            return register
+
+        @tree.command(name="req", description="Ask server staff for IPv4, extra ports or renewal")
+        @app_commands.allowed_contexts(guilds=False, dms=True, private_channels=False)
+        @app_commands.allowed_installs(guilds=True, users=False)
+        @app_commands.describe(
+            message="Your request to staff. Never include passwords or private commands."
+        )
+        async def req(
+            interaction: discord.Interaction,
+            message: app_commands.Range[
+                str, 1, 450
+            ] = "I completed my invites. Can I get an IPv4 please?",
+        ):
+            await self.publish_request(interaction, message)
+
+        @server(
+            "staff",
+            "Allow or revoke a member's permission to issue IPv4 and port upgrades",
+            admin_only=True,
+        )
+        @app_commands.describe(
+            member="Member who can verify invites", allow="True to grant, false to revoke"
+        )
+        async def staff(interaction: discord.Interaction, member: discord.Member, allow: bool):
+            if member.bot:
+                raise Problem("Select a human member.")
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            async with self.review_lock:
+                service.book.set_staff(member.id, allow)
+            text = f"<@{interaction.user.id}> {'granted' if allow else 'revoked'} IPv4 agent access for <@{member.id}>."
+            await interaction.edit_original_response(content=text)
+            with suppress(Problem, discord.HTTPException):
+                await self.staff_channel().send(text)
+
+        @server("deploy", "Spend 4 unused invites for exactly 20 ports and 28 days")
+        @app_commands.describe(
+            member="IPv4 recipient", verified_invites="Verified lifetime total including spent invites"
+        )
+        async def deploy(
+            interaction: discord.Interaction,
+            member: discord.Member,
+            verified_invites: app_commands.Range[int, 4, 999999999],
+        ):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await self.approve(interaction, "deploy", member.id, verified_invites)
+
+        @server("addports", "Spend 1 unused invite per extra pair of ports until the main lease expires")
+        @app_commands.describe(
+            member="IPv4 owner",
+            verified_invites="Verified lifetime total including spent invites",
+            pairs="Number of invites to spend, 2 ports each",
+        )
+        async def addports(
+            interaction: discord.Interaction,
+            member: discord.Member,
+            verified_invites: app_commands.Range[int, 1, 999999999],
+            pairs: app_commands.Range[int, 1, 2500] = 1,
+        ):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await self.approve(interaction, "addports", member.id, verified_invites, pairs)
+
+        @server("renew", "Spend 4 unused invites to extend the current IPv4 and its ports by 28 days")
+        @app_commands.describe(
+            member="IPv4 owner", verified_invites="Verified lifetime total including spent invites"
+        )
+        async def renew(
+            interaction: discord.Interaction,
+            member: discord.Member,
+            verified_invites: app_commands.Range[int, 4, 999999999],
+        ):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await self.approve(interaction, "renew", member.id, verified_invites)
+
+        @server("leases", "Show members, IPv4s, port groups, lease IDs and expiry times")
+        async def leases(interaction: discord.Interaction, page: app_commands.Range[int, 1, 12] = 1):
+            await interaction.response.send_message(
+                embed=show_leases(service.book.all(), page), ephemeral=True
+            )
+
+        @server(
+            "release",
+            "Make a held group available after verifying the old tunnel is gone",
+            admin_only=True,
+        )
+        @app_commands.describe(
+            lease_id="Held or unconfirmed lease ID from /leases",
+            tunnel_closed="Confirm the old node and tunnel are gone",
+        )
+        async def release(interaction: discord.Interaction, lease_id: str, tunnel_closed: bool):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            row = await service.release(lease_id, tunnel_closed)
+            await interaction.edit_original_response(content=f"Group `{row.ports}` is available again.")
+
+        @release.autocomplete("lease_id")
+        async def suggest(interaction: discord.Interaction, current: str):
+            if interaction.guild_id != self.guild.id or not interaction.permissions.administrator:
+                return []
+            choices = []
+            for row in service.book.all():
+                if row.state == "active":
+                    continue
+                label = f"{row.ref} · group {row.slot} · {row.owner} · {row.state}"
+                if current.lower() in label:
+                    choices.append(app_commands.Choice(name=label, value=row.ref))
+            return choices[:25]
+
+        tree.error(report)
+
+    async def setup_hook(self):
+        self.add_view(Review(self))
+        await self.tree.sync(guild=self.guild)
+        await self.tree.sync()
+        LOG.info("Registered server commands and DM requests.")
+
+    async def on_ready(self):
+        LOG.info("Discord bot connected.")
+        try:
+            self.staff_channel()
+        except Problem as exc:
+            LOG.error("%s", exc)
+
+
+async def expire(service: Service):
+    while True:
+        try:
+            await service.sweep()
+        except Problem as exc:
+            LOG.warning("Expiry check will retry: %s", exc)
+        except Exception as exc:  # noqa: BLE001 - never log credentials or raw HTTP responses
+            LOG.error("Expiry check failed (%s). Retrying in one minute.", type(exc).__name__)
+        await asyncio.sleep(60)
+
+
+async def run(check: bool):
+    load_dotenv(Path(__file__).with_name(".env"), interpolate=False)
+    key = required("API_KEY")
+    base = api_base(os.getenv("API_BASE_URL", DEFAULT_URL))
+    reseller = os.getenv("RESELLER_ID", "").strip()
+    auto = os.getenv("AUTO_FORWARD", "true").strip().lower()
+    if auto not in ("true", "false"):
+        raise Problem("Set AUTO_FORWARD to true or false.")
+    excluded = port_set(os.getenv("EXCLUDED_PORTS", ""))
+    guild_id = int(required("GUILD_ID"))
+    log_id = int(required("LOG_CHANNEL_ID"))
+    if not (0 < guild_id < 2**63 and 0 < log_id < 2**63):
+        raise Problem("Set GUILD_ID and LOG_CHANNEL_ID to the numeric server and staff channel IDs.")
+    async with aiohttp.ClientSession() as session:
+        gateway = Gateway(session, base, key, reseller, auto == "true")
+        if check:
+            nodes = await gateway.nodes()
+            print(f"API connected. {len(nodes)} visible nodes. No changes made.")
+            return
+        token = required("DISCORD_TOKEN")
+        db = Book(Path("data/leases.sqlite3"), f"{guild_id}|{base}|{reseller}")
+        try:
+            service = Service(db, gateway, excluded)
+            task = asyncio.create_task(expire(service))
+            try:
+                async with Bot(service, guild_id, log_id) as client:
+                    await client.start(token)
+            finally:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        finally:
+            db.close()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--check", action="store_true", help="Validate API access without changing the gateway."
+    )
+    args = parser.parse_args()
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
+    # Avoid library tracebacks or HTTP debug logs that could include credentials.
+    for name in ("discord", "aiohttp"):
+        logger = logging.getLogger(name)
+        logger.addHandler(logging.NullHandler())
+        logger.propagate = False
+    with suppress(KeyboardInterrupt):
+        try:
+            asyncio.run(run(args.check))
+        except Problem as exc:
+            raise SystemExit(str(exc)) from None
+        except sqlite3.OperationalError:
+            raise SystemExit(
+                "Cannot open or update the lease database. Check permissions and run one bot."
+            ) from None
+        except (ValueError, OverflowError):
+            raise SystemExit(
+                "Check GUILD_ID, LOG_CHANNEL_ID, API_BASE_URL and EXCLUDED_PORTS in .env."
+            ) from None
+        except discord.LoginFailure:
+            raise SystemExit("Discord rejected DISCORD_TOKEN.") from None
+        except Exception as exc:  # noqa: BLE001 - never log credentials or raw HTTP responses
+            raise SystemExit(
+                f"Startup failed ({type(exc).__name__}). Check Discord access and settings."
+            ) from None
+
+
+if __name__ == "__main__":
+    main()

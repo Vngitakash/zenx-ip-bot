@@ -1,0 +1,121 @@
+# ZenX IP Bot
+
+A Discord bot for one server that assigns shared public IPv4 ports to existing Linux VPSs through the Vampire Nodes provisioning API. Members send `/req` to the bot in a DM. A server administrator or a trusted reviewer checks the invite tracker and approves or declines the request in a staff channel.
+
+| Purchase | Cost | What changes |
+| --- | --- | --- |
+| First IPv4 assignment | 4 unused invites | 20 public ports for 28 days |
+| Extra ports on an active lease | 1 unused invite per pair | 2 more ports on the same node. The expiry stays the same. |
+| Renewal before expiry | 4 unused invites | 28 days added to the existing end date for the main IP and all its extra ports |
+
+**One active lease per member.** The gateway shares its IPv4 across VPSs. Each member gets their own port set and private setup command. The bot does not create a VM or a dedicated IP.
+
+## Install on your VPS
+
+Use a separate Discord application for this bot. It syncs its own global DM command and server commands on startup.
+
+1. Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications). Copy the bot token to the VPS. Install it on your server with the `bot` and `applications.commands` scopes. The bot uses the standard Guilds intent. You can leave privileged intents off.
+2. Create a private **text channel** for staff. Allow reviewers to see it. Give the bot View Channel, Send Messages, Embed Links and Read Message History there. The bot does not need Administrator. Enable Developer Mode in your Discord settings to copy the server ID and channel ID.
+3. Have your gateway key ready. A reseller key needs a pool that covers the port sets below. For a gateway admin key, set `RESELLER_ID` if assigning from a particular reseller pool. Check the gateway's management ports and list any you want skipped in `EXCLUDED_PORTS`.
+4. Clone this private repository on a VPS with GitHub access, or extract the ZIP and enter the extracted folder. With an SSH key authorized for this repository, run
+
+```sh
+git clone git@github.com:Vngitakash/zenx-ip-bot.git
+cd zenx-ip-bot
+```
+
+5. Create the private configuration and fill in the first four values.
+
+```sh
+cp .env.example .env
+chmod 600 .env
+nano .env
+```
+
+| Variable | Value |
+| --- | --- |
+| `DISCORD_TOKEN` | Discord bot token |
+| `GUILD_ID` | Discord server ID |
+| `LOG_CHANNEL_ID` | Private staff text channel ID |
+| `API_KEY` | Provisioning key, without the word Bearer |
+| `API_BASE_URL` | Defaults to `https://zenx-ip.vampirenodes.in/`. The bot appends `/api`. |
+| `RESELLER_ID` | Leave blank for a reseller key. |
+| `AUTO_FORWARD` | Defaults to `true`. Use `false` if you want to configure forwarding rules manually. |
+| `EXCLUDED_PORTS` | Optional list such as `22,80,443,20000-20019`. An excluded base port skips its entire group. |
+
+### Start with Docker Compose
+
+Run these commands in the bot directory on a host with Docker and the Compose plugin. The read-only check calls `GET /api/nodes` without creating nodes or logging in to Discord.
+
+```sh
+docker compose build
+docker compose run --rm bot python bot.py --check
+docker compose up -d
+docker compose logs --tail=50 bot
+```
+
+Look for the Discord connection and registration messages. Verify that `/leases` works as an administrator and send a test `/req` by DM. Decline the test request to verify delivery without creating a real allocation. After an update or configuration change, run `docker compose up -d --build`.
+
+### Start directly with Python
+
+Alternatively, use Python 3.12 in the project directory.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+python bot.py --check
+python bot.py
+```
+
+Keep this process running, including after reboots. Choose one installation method and run one instance. Docker Compose uses a restart policy and a persistent named volume. The Python version writes data to `data/leases.sqlite3` in the working directory.
+
+## Review a request
+
+In a DM, a member runs `/req` with an optional message such as “I completed my invites. Can I get an IPv4 please?” The bot checks membership and posts a card in the staff channel. It shows the member ID, message, plan, spent invites and any active lease. A member can have one open request and can resend it after 24 hours. Old approval buttons stop working when the request is replaced or closed.
+
+Choose **Assign IPv4**, **Add ports**, **Renew** or **Decline**. Check your invite tracker and enter the member’s **verified lifetime total, including previously spent invites**. The bot subtracts earlier purchases automatically. A member’s message alone never proves their count. Staff are trusted to enter accurate totals. The bot does not read any third-party tracker.
+
+For example, a member with 4 verified invites gets exactly 20 ports. When their total reaches 5, one extra pair brings them to 22 ports. With 9 total invites, they can renew all 22 ports for another 28 days. Redeeming the same five invites twice is blocked. If the initial total is already 9, the first assignment still costs only 4. The remaining 5 can be used later.
+
+The recipient receives a private DM with the IPv4, ports, expiry and install command. They run it on their Linux VPS. Keep it private because it includes a node token. For an administrator assigning their own IP, the bot uses a private Discord response. A blocked DM normally stops a new assignment before the API call. If delivery fails after creation, use **Connect** in the gateway dashboard and send the private command to the correct recipient. Check `/leases` first to avoid duplicates.
+
+## Server commands
+
+All commands work only on the configured server except `/req`, which is DM-only. The bot checks permissions again on button clicks and form submission.
+
+| Command | Who can run it | Purpose |
+| --- | --- | --- |
+| `/staff member:@Alex allow:true` | Administrator | Grant review and assignment access. Use `false` to revoke. Set channel visibility separately. |
+| `/deploy member:@Sam verified_invites:4` | Administrator or authorized reviewer | Buy the initial 20 ports. |
+| `/addports member:@Sam verified_invites:5 pairs:1` | Administrator or authorized reviewer | Spend one invite per extra pair. |
+| `/renew member:@Sam verified_invites:9` | Administrator or authorized reviewer | Spend four new invites before expiry. |
+| `/leases` | Administrator or authorized reviewer | Check current allocations, pending changes and held groups. Supports `page`. |
+| `/release lease_id:… tunnel_closed:true` | Administrator | Return a held or unconfirmed group to the pool after verification. Cannot delete an active lease. |
+
+Reviewers cannot approve their own assignments or grant access to other people. Direct commands use the same pricing and verification rules as the staff buttons. Approval records go to the staff channel without install commands or API keys.
+
+## Ports and expiry
+
+The first five groups match the dashboard example. Each subsequent group advances by one two-digit port, three three-digit ports, six four-digit ports and ten five-digit ports.
+
+```text
+11,111-113,1111-1116,11111-11120
+12,114-116,1117-1122,11121-11130
+13,117-119,1123-1128,11131-11140
+14,120-122,1129-1134,11141-11150
+15,123-125,1135-1140,11151-11160
+16,126-128,1141-1146,11161-11170
+```
+
+The 89 possible groups start at 11 through 99. Their combined ranges are `11-99,111-377,1111-1644,11111-12000`. Add-ons use free ports from `20000-24999`. Ports 25570 and 25571 stay untouched. The bot checks visible nodes and skips groups with any overlap. Gateway reservations, exclusions and pool limits can reduce available capacity. Add-on changes use `POST /api/nodes/assign` on the existing node.
+
+The expiry worker runs on startup and checks every minute. When the lease ends it verifies the saved node ID, name and ports, then calls `POST /api/nodes/delete` to remove the node, rules and token together. Extra ports end at the same time. If the bot or gateway is offline, cleanup waits until it can run. Failures retry. If you manually rename a managed node or edit its ports, the bot stops automatic deletion of the mismatched node. Inspect the logs and the gateway if a removal stays pending.
+
+After deletion, verify the previous tunnel has closed, especially for older or offline agents. Then use `/release` to make those ports available again. The bot also checks that the node and ports are absent from the gateway. A timed-out create is reconciled by its unique name and port set. For a request that remains unconfirmed, verify the gateway before releasing the reservation.
+
+**Keep the database.** It contains the lease schedule, staff grants, outstanding requests and invitation spending. Back it up with the bot stopped. Keep the same database when updating. Removing the Compose volume or deleting the database loses expiry tracking and invite history. Keep `.env`, database backups, API responses and setup commands out of Git.
+
+## Offline tests
+
+With dependencies installed, run `python -m unittest discover -s tests -v`. Tests use temporary SQLite databases, mocked Discord interactions and a loopback gateway. They do not contact your production API.

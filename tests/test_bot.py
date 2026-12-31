@@ -1,0 +1,186 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+
+from bot import Bot, private_setup, show_leases
+from gateway import Problem
+from leases import Book, Lease, Service
+from review import Review, Verify
+from tests.test_leases import FakeGateway
+
+
+class BotTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.book = Book(Path(self.tempdir.name) / "data.db", "bot")
+        self.service = Service(self.book, FakeGateway(), set())
+        self.bot = Bot(self.service, 10, 20)
+        self.interaction = SimpleNamespace(
+            user=SimpleNamespace(id=2, bot=False),
+            permissions=discord.Permissions(administrator=True),
+            guild_id=10,
+            channel_id=20,
+            edit_original_response=AsyncMock(),
+            response=AsyncMock(),
+        )
+        self.message = SimpleNamespace(edit=AsyncMock())
+        self.member = SimpleNamespace(id=1, bot=False, send=AsyncMock(return_value=self.message))
+        self.bot.member = AsyncMock(return_value=self.member)
+        self.channel = MagicMock()
+        self.channel.send = AsyncMock(return_value=SimpleNamespace(id=42))
+        self.log = AsyncMock()
+        self.channel.get_partial_message.return_value = self.log
+        self.bot.staff_channel = lambda: self.channel
+
+    def tearDown(self):
+        self.book.close()
+        self.tempdir.cleanup()
+
+    def command(self, name):
+        return self.bot.tree.get_command(name, guild=self.bot.guild)
+
+    async def test_guild_and_admin_checks(self):
+        (dm,) = self.bot.tree.get_commands()
+        self.assertEqual(dm.name, "req")
+        self.assertEqual(dm.to_dict(self.bot.tree)["contexts"], [1])
+        commands = self.bot.tree.get_commands(guild=self.bot.guild)
+        self.assertEqual(
+            {c.name for c in commands}, {"staff", "deploy", "leases", "renew", "release", "addports"}
+        )
+        for command in commands:
+            self.assertTrue(command.guild_only)
+            self.assertTrue(await command._check_can_run(self.interaction))
+            self.interaction.permissions = discord.Permissions.none()
+            with self.assertRaises(discord.app_commands.CheckFailure):
+                await command._check_can_run(self.interaction)
+            self.book.set_staff(2, True)
+            if command.name in ("staff", "release"):
+                self.assertTrue(command.default_permissions.administrator)
+                with self.assertRaises(discord.app_commands.CheckFailure):
+                    await command._check_can_run(self.interaction)
+            else:
+                self.assertTrue(await command._check_can_run(self.interaction))
+            self.interaction.permissions = discord.Permissions(administrator=True)
+            self.interaction.guild_id = 11
+            with self.assertRaises(discord.app_commands.CheckFailure):
+                await command._check_can_run(self.interaction)
+            self.interaction.guild_id = 10
+            self.book.set_staff(2, False)
+
+    async def test_dm_request_approval_and_duplicate_protection(self):
+        incoming = SimpleNamespace(
+            guild_id=None,
+            user=self.member,
+            channel=MagicMock(spec=discord.DMChannel),
+            response=AsyncMock(),
+            edit_original_response=AsyncMock(),
+        )
+        await self.bot.publish_request(incoming, "I completed my invites.")
+        self.assertEqual(self.book.requester(42), 1)
+        self.assertIsInstance(self.channel.send.await_args.kwargs["view"], Review)
+        self.assertTrue(self.channel.send.await_args.kwargs["view"].is_persistent())
+        self.assertFalse(self.book.all())
+        with self.assertRaises(Problem):
+            await self.bot.publish_request(incoming, "Again.")
+        self.channel.send.assert_awaited_once()
+        await self.bot.approve(self.interaction, "deploy", 1, 4, message_id=42)
+        self.assertIsNone(self.book.request(1))
+        self.assertIn(
+            "sensitive-install-placeholder", str(self.message.edit.await_args.kwargs["embed"].to_dict())
+        )
+        summary = self.interaction.edit_original_response.await_args.kwargs["embed"]
+        self.assertNotIn("sensitive-install-placeholder", str(summary.to_dict()))
+        self.assertNotIn("sensitive-install-placeholder", str(self.log.edit.await_args))
+        self.assertNotIn("sensitive-install-placeholder", str(show_leases(self.book.all(), 1).to_dict()))
+        with self.assertRaises(Problem):
+            await self.bot.approve(self.interaction, "renew", 1, 8, message_id=42)
+        self.assertEqual(self.book.spent(1), 4)
+
+    async def test_request_only_accepts_a_dm_from_a_member(self):
+        with self.assertRaises(Problem):
+            await self.bot.publish_request(self.interaction, "test")
+        self.interaction.guild_id = None
+        self.interaction.channel = MagicMock(spec=discord.DMChannel)
+        self.bot.member.side_effect = Problem("Not a member.")
+        with self.assertRaises(Problem):
+            await self.bot.publish_request(self.interaction, "test")
+        self.channel.send.assert_not_awaited()
+
+    async def test_revoked_access_checked_again_at_modal_submission(self):
+        self.book.open_request(1, 42, 0)
+        self.interaction.permissions = discord.Permissions.none()
+        self.book.set_staff(2, True)
+        view = Review(self.bot)
+        self.assertTrue(await view.interaction_check(self.interaction))
+        modal = Verify(self.bot, 42, "deploy", 1)
+        modal.total._value = "4"
+        self.book.set_staff(2, False)
+        with self.assertRaises(Problem):
+            await modal.on_submit(self.interaction)
+        self.assertEqual(self.book.requester(42), 1)
+        self.assertFalse(self.book.all())
+
+    async def test_deployed_by_agent_and_extended_later(self):
+        self.interaction.permissions = discord.Permissions.none()
+        self.book.set_staff(2, True)
+        await self.command("deploy").callback(self.interaction, self.member, 4)
+        self.interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        await self.command("addports").callback(self.interaction, self.member, 5)
+        await self.command("renew").callback(self.interaction, self.member, 9)
+        self.assertEqual(self.book.spent(1), 9)
+        self.assertEqual(self.service.current(1).extra, "20000-20001")
+        with self.assertRaises(Problem):
+            await self.bot.approve(self.interaction, "deploy", 2, 4)
+
+    async def test_decline_closes_without_spending(self):
+        self.interaction.message = SimpleNamespace(id=42)
+        self.book.open_request(1, 42, 0)
+        await self.bot.decline(self.interaction)
+        self.assertIsNone(self.book.request(1))
+        self.assertEqual(self.book.spent(1), 0)
+        self.member.send.assert_awaited_once()
+
+    async def test_admin_staff_command_and_restart(self):
+        await self.command("staff").callback(self.interaction, self.member, True)
+        self.assertTrue(self.book.is_staff(1))
+        self.book.open_request(1, 74, 100)
+        self.book.close()
+        self.book = Book(Path(self.tempdir.name) / "data.db", "bot")
+        self.service.book = self.book
+        self.assertTrue(self.book.is_staff(1))
+        self.assertEqual(self.book.requester(74), 1)
+        await self.command("staff").callback(self.interaction, self.member, False)
+        self.assertFalse(self.book.is_staff(1))
+
+    async def test_verify_modal_requires_enough_invites_and_allows_retry(self):
+        self.book.open_request(1, 42, 0)
+        modal = Verify(self.bot, 42, "deploy", 1)
+        modal.total._value = "3"
+        with self.assertRaises(Problem):
+            await modal.on_submit(self.interaction)
+        self.assertEqual(self.book.requester(42), 1)
+        self.assertFalse(self.service.gateway.creates)
+        retry = Verify(self.bot, 42, "deploy", 1)
+        retry.total._value = "4"
+        await retry.on_submit(self.interaction)
+        self.assertIsNone(self.book.request(1))
+        self.assertEqual(self.book.spent(1), 4)
+
+    async def test_closed_dms_block_creation(self):
+        failure = discord.Forbidden(SimpleNamespace(status=403, reason="closed"), "forbidden")
+        self.member.send.side_effect = failure
+        with self.assertRaises(Problem):
+            await self.bot.approve(self.interaction, "deploy", 1, 4)
+        self.assertFalse(self.service.gateway.creates)
+
+    async def test_long_install_command(self):
+        row = Lease("ab123", 11, 1, 2, 1000, 2500000, "active", "node", "192.0.2.5")
+        command = "private " + "x" * 1500
+        embed, files = private_setup(row, command)
+        self.assertNotIn(command, str(embed.to_dict()))
+        self.assertEqual(files[0].fp.read(), command.encode())
+        files[0].close()
