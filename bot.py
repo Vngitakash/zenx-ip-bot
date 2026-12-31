@@ -21,6 +21,8 @@ from review import ACTIONS, PLAN, Review, report
 
 LOG = logging.getLogger("zenx")
 DEFAULT_URL = "https://zenx-ip.vampirenodes.in/"
+IPV4_GUILD_ID = 1547198576684306532
+VAMPIRE_GUILD_ID = 1487102853846798416
 PAGE_SIZE = 8
 
 
@@ -90,12 +92,15 @@ def show_leases(rows: list[Lease], page: int) -> discord.Embed:
 
 
 class Bot(discord.Client):
-    def __init__(self, service: Service, guild_id: int, log_id: int):
+    def __init__(
+        self, service: Service, guild_id: int, log_id: int, required_guild_id: int = VAMPIRE_GUILD_ID
+    ):
         super().__init__(
             intents=discord.Intents(guilds=True), allowed_mentions=discord.AllowedMentions.none()
         )
         self.tree = app_commands.CommandTree(self)
         self.guild = discord.Object(id=guild_id)
+        self.required_guild_id = required_guild_id
         self.log_id = log_id
         self.service = service
         self.review_lock = asyncio.Lock()
@@ -120,18 +125,32 @@ class Bot(discord.Client):
             raise Problem("Cannot find the staff log channel. Check LOG_CHANNEL_ID and bot access.")
         return channel
 
-    async def member(self, member_id: int) -> discord.Member:
-        guild = self.get_guild(self.guild.id)
-        if guild is None:
-            raise Problem("The configured server is unavailable.")
+    async def fetch_membership(self, guild_id: int, label: str, member_id: int) -> discord.Member:
+        guild = self.get_guild(guild_id)
+        if guild is None or guild.unavailable:
+            raise Problem(
+                f"Cannot verify {label} membership. Ask staff to check the bot is in that server."
+            )
         try:
             member = await guild.fetch_member(member_id)
         except discord.NotFound:
             raise Problem(
-                "Only current members of the configured server can receive IPv4 service."
+                f"The recipient must join **{label}** (server ID `{guild_id}`) first."
             ) from None
+        except discord.HTTPException:
+            raise Problem(
+                f"Discord could not verify {label} membership. Please try again later."
+            ) from None
+        if member.pending:
+            raise Problem(f"The recipient must finish membership screening in **{label}** first.")
         if member.bot:
             raise Problem("Select a human member.")
+        return member
+
+    async def member(self, member_id: int) -> discord.Member:
+        # Fetch both memberships on each request and approval. Never rely on cached roles.
+        member = await self.fetch_membership(self.guild.id, "the IPv4 server", member_id)
+        await self.fetch_membership(self.required_guild_id, "Vampire Nodes", member_id)
         return member
 
     async def publish_request(self, interaction: discord.Interaction, message: str):
@@ -433,6 +452,10 @@ class Bot(discord.Client):
 
     async def on_ready(self):
         LOG.info("Discord bot connected.")
+        if self.get_guild(self.required_guild_id) is None:
+            LOG.error(
+                "Install the bot in Vampire Nodes too. IPv4 claims are blocked until membership is verifiable."
+            )
         try:
             self.staff_channel()
         except Problem as exc:
@@ -459,10 +482,13 @@ async def run(check: bool):
     if auto not in ("true", "false"):
         raise Problem("Set AUTO_FORWARD to true or false.")
     excluded = port_set(os.getenv("EXCLUDED_PORTS", ""))
-    guild_id = int(required("GUILD_ID"))
+    guild_id = int(os.getenv("GUILD_ID", str(IPV4_GUILD_ID)))
+    required_guild_id = int(os.getenv("REQUIRED_GUILD_ID", str(VAMPIRE_GUILD_ID)))
     log_id = int(required("LOG_CHANNEL_ID"))
-    if not (0 < guild_id < 2**63 and 0 < log_id < 2**63):
-        raise Problem("Set GUILD_ID and LOG_CHANNEL_ID to the numeric server and staff channel IDs.")
+    if not all(0 < value < 2**63 for value in (guild_id, required_guild_id, log_id)):
+        raise Problem("Check the numeric server and staff channel IDs.")
+    if guild_id == required_guild_id:
+        raise Problem("The IPv4 and Vampire Nodes server IDs must be different.")
     async with aiohttp.ClientSession() as session:
         gateway = Gateway(session, base, key, reseller, auto == "true")
         if check:
@@ -475,7 +501,7 @@ async def run(check: bool):
             service = Service(db, gateway, excluded)
             task = asyncio.create_task(expire(service))
             try:
-                async with Bot(service, guild_id, log_id) as client:
+                async with Bot(service, guild_id, log_id, required_guild_id) as client:
                     await client.start(token)
             finally:
                 task.cancel()
@@ -508,7 +534,7 @@ def main():
             ) from None
         except (ValueError, OverflowError):
             raise SystemExit(
-                "Check GUILD_ID, LOG_CHANNEL_ID, API_BASE_URL and EXCLUDED_PORTS in .env."
+                "Check GUILD_ID, REQUIRED_GUILD_ID, LOG_CHANNEL_ID, API_BASE_URL and EXCLUDED_PORTS in .env."
             ) from None
         except discord.LoginFailure:
             raise SystemExit("Discord rejected DISCORD_TOKEN.") from None

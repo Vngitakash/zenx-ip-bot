@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 
-from bot import Bot, private_setup, show_leases
+from bot import IPV4_GUILD_ID, VAMPIRE_GUILD_ID, Bot, private_setup, show_leases
 from gateway import Problem
 from leases import Book, Lease, Service
 from review import Review, Verify
@@ -109,6 +109,48 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Problem):
             await self.bot.publish_request(self.interaction, "test")
         self.channel.send.assert_not_awaited()
+
+    async def test_two_server_checks_run_again_before_approval(self):
+        bot = Bot(self.service, IPV4_GUILD_ID, 20)
+        self.assertEqual(bot.guild.id, 1547198576684306532)
+        self.assertEqual(bot.required_guild_id, 1487102853846798416)
+        self.assertFalse(bot.tree.get_commands(guild=discord.Object(id=VAMPIRE_GUILD_ID)))
+        self.member.pending = False
+        main = SimpleNamespace(unavailable=False, fetch_member=AsyncMock(return_value=self.member))
+        other = SimpleNamespace(unavailable=False, fetch_member=AsyncMock(return_value=self.member))
+        bot.get_guild = {IPV4_GUILD_ID: main, VAMPIRE_GUILD_ID: other}.get
+        bot.staff_channel = lambda: self.channel
+        incoming = SimpleNamespace(
+            guild_id=None,
+            user=self.member,
+            channel=MagicMock(spec=discord.DMChannel),
+            response=AsyncMock(),
+            edit_original_response=AsyncMock(),
+        )
+        await bot.publish_request(incoming, "Request")
+        self.assertEqual(self.book.requester(42), 1)
+        other.fetch_member.side_effect = discord.NotFound(
+            SimpleNamespace(status=404, reason="gone"), "missing"
+        )
+        self.interaction.guild_id = IPV4_GUILD_ID
+        with self.assertRaisesRegex(Problem, "Vampire Nodes"):
+            await bot.approve(self.interaction, "deploy", 1, 4, message_id=42)
+        self.assertEqual(other.fetch_member.await_count, 2)
+        self.assertEqual(main.fetch_member.await_count, 2)
+        self.assertEqual(self.book.spent(1), 0)
+        self.assertEqual(self.book.requester(42), 1)
+        self.assertFalse(self.service.gateway.creates)
+
+    async def test_no_claims_when_vampire_membership_cannot_be_verified(self):
+        bot = Bot(self.service, 10, 20)
+        self.member.pending = False
+        main = SimpleNamespace(unavailable=False, fetch_member=AsyncMock(return_value=self.member))
+        bot.get_guild = {10: main}.get
+        for action in ("deploy", "renew", "addports"):
+            with self.assertRaisesRegex(Problem, "Vampire Nodes"):
+                await bot.approve(self.interaction, action, 1, 10)
+        self.assertFalse(self.service.gateway.creates)
+        self.assertEqual(self.book.spent(1), 0)
 
     async def test_revoked_access_checked_again_at_modal_submission(self):
         self.book.open_request(1, 42, 0)

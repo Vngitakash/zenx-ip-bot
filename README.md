@@ -1,6 +1,8 @@
 # ZenX IP Bot
 
-A Discord bot for one server that assigns shared public IPv4 ports to existing Linux VPSs through the Vampire Nodes provisioning API. Members send `/req` to the bot in a DM. A server administrator or a trusted reviewer checks the invite tracker and approves or declines the request in a staff channel.
+A Discord bot that assigns shared public IPv4 ports to existing Linux VPSs through the Vampire Nodes provisioning API. Members send `/req` to the bot in a DM. A server administrator or a trusted reviewer checks the invite tracker and approves or declines the request in a staff channel.
+
+**Install the same bot in both servers.** Staff commands and the request log belong to the IPv4 server (`1547198576684306532`). Every recipient must also be a member of Vampire Nodes (`1487102853846798416`). The bot checks both memberships on each DM request and again before assigning, adding ports or renewing. If a membership cannot be verified, no purchase goes through. Vampire Nodes administrators do not get IPv4 staff access through that membership. Leaving after assignment does not trigger early deletion. The 28-day expiry still applies.
 
 | Purchase | Cost | What changes |
 | --- | --- | --- |
@@ -14,8 +16,8 @@ A Discord bot for one server that assigns shared public IPv4 ports to existing L
 
 Use a separate Discord application for this bot. It syncs its own global DM command and server commands on startup.
 
-1. Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications). Copy the bot token to the VPS. Install it on your server with the `bot` and `applications.commands` scopes. The bot uses the standard Guilds intent. You can leave privileged intents off.
-2. Create a private **text channel** for staff. Allow reviewers to see it. Give the bot View Channel, Send Messages, Embed Links and Read Message History there. The bot does not need Administrator. Enable Developer Mode in your Discord settings to copy the server ID and channel ID.
+1. Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications). Copy the bot token to the VPS. Install it on both servers with the `bot` and `applications.commands` scopes. The bot uses the standard Guilds intent and fetches individual members by ID. You can leave privileged intents off.
+2. Create a private **text channel** for staff on the IPv4 server. Allow reviewers to see it. Give the bot View Channel, Send Messages, Embed Links and Read Message History there. The bot does not need Administrator. Enable Developer Mode in your Discord settings to copy the channel ID.
 3. Have your gateway key ready. A reseller key needs a pool that covers the port sets below. For a gateway admin key, set `RESELLER_ID` if assigning from a particular reseller pool. Check the gateway's management ports and list any you want skipped in `EXCLUDED_PORTS`.
 4. Clone this private repository on a VPS with GitHub access, or extract the ZIP and enter the extracted folder. With an SSH key authorized for this repository, run
 
@@ -24,7 +26,7 @@ git clone git@github.com:Vngitakash/zenx-ip-bot.git
 cd zenx-ip-bot
 ```
 
-5. Create the private configuration and fill in the first four values.
+5. Create the private configuration and fill in the first three values. Both server IDs are already set.
 
 ```sh
 cp .env.example .env
@@ -35,7 +37,8 @@ nano .env
 | Variable | Value |
 | --- | --- |
 | `DISCORD_TOKEN` | Discord bot token |
-| `GUILD_ID` | Discord server ID |
+| `GUILD_ID` | IPv4 server, preset to `1547198576684306532` |
+| `REQUIRED_GUILD_ID` | Vampire Nodes, preset to `1487102853846798416` |
 | `LOG_CHANNEL_ID` | Private staff text channel ID |
 | `API_KEY` | Provisioning key, without the word Bearer |
 | `API_BASE_URL` | Defaults to `https://zenx-ip.vampirenodes.in/`. The bot appends `/api`. |
