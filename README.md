@@ -1,4 +1,6 @@
-# ZenX IP Bot
+# ZenXCloud × VampireNodes
+
+[Join Vampire Nodes](https://discord.gg/tKa9beGMFs) · IPv4 provided by [www.vampirenodes.com](https://www.vampirenodes.com)
 
 A Discord bot that assigns shared public IPv4 ports to existing Linux VPSs through the Vampire Nodes provisioning API. Members send `/req` to the bot in a DM. A server administrator or a trusted reviewer checks the invite tracker and approves or declines the request in a staff channel.
 
@@ -11,6 +13,18 @@ A Discord bot that assigns shared public IPv4 ports to existing Linux VPSs throu
 | Renewal before expiry | 4 unused invites | 28 days added to the existing end date for the main IP and all its extra ports |
 
 **One active lease per member.** The gateway shares its IPv4 across VPSs. Each member gets their own port set and private setup command. The bot does not create a VM or a dedicated IP.
+
+When someone sends `/req` before joining Vampire Nodes, the bot shows a **Join Vampire Nodes** button. After joining and completing any screening, the member can send `/req` again. No request is logged or invites spent until the membership check passes.
+
+## Update an existing Docker installation
+
+Run these commands in your existing `zenx-ip-bot` directory. Keep the existing `.env` and database volume. The invite, website and branding are built in.
+
+```sh
+git pull --ff-only origin main
+docker compose up -d --build
+docker compose logs --tail=50 bot
+```
 
 ## Install on your VPS
 

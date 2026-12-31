@@ -8,12 +8,50 @@ from discord import app_commands
 from gateway import Problem
 
 LOG = logging.getLogger("zenx.review")
+BRAND = "ZenXCloud × VampireNodes"
+INVITE_URL = "https://discord.gg/tKa9beGMFs"
+PROVIDER = "www.vampirenodes.com"
+PROVIDER_URL = f"https://{PROVIDER}"
 ACTIONS = {"deploy": "Assign IPv4", "addports": "Add ports", "renew": "Renew IPv4"}
 PLAN = "4 invites → IPv4 with 20 ports for 28 days\n1 invite → 2 extra ports until expiry\n4 new invites → 28 more days"
 
 
+class JoinRequired(Problem):
+    """The claimant is missing from the required Vampire Nodes server."""
+
+
+def branded(card: discord.Embed) -> discord.Embed:
+    card.set_author(name=BRAND, url=PROVIDER_URL)
+    card.add_field(name="Provider", value=f"[{PROVIDER}]({PROVIDER_URL})", inline=False)
+    return card
+
+
+def request_card(title: str, description: str, *, blocked: bool = False) -> discord.Embed:
+    card = discord.Embed(title=title, description=description, colour=0xF2AB42 if blocked else 0x1AB598)
+    card.add_field(name="Invite rewards", value=PLAN, inline=False)
+    return branded(card)
+
+
+def join_button() -> discord.ui.View:
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Join Vampire Nodes", url=INVITE_URL))
+    return view
+
+
 async def report(interaction: discord.Interaction, error: Exception):
     cause = getattr(error, "original", error)
+    if isinstance(cause, JoinRequired):
+        instructions = (
+            "Join Vampire Nodes, complete any membership screening, then send me `/req` again."
+            if interaction.guild_id is None
+            else "The recipient must join Vampire Nodes before approval. Share the invite below and retry."
+        )
+        card = request_card("Vampire Nodes membership required", instructions, blocked=True)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(embed=card, view=join_button())
+        else:
+            await interaction.response.send_message(embed=card, view=join_button(), ephemeral=True)
+        return
     if isinstance(cause, app_commands.CheckFailure):
         text = "You don't have permission to do that on this server."
     elif isinstance(cause, Problem):

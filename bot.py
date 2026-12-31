@@ -17,7 +17,17 @@ from dotenv import load_dotenv
 
 from gateway import Gateway, Problem, api_base, port_set
 from leases import BASE_COST, Book, Lease, Service
-from review import ACTIONS, PLAN, Review, report
+from review import (
+    ACTIONS,
+    BRAND,
+    INVITE_URL,
+    PLAN,
+    JoinRequired,
+    Review,
+    branded,
+    report,
+    request_card,
+)
 
 LOG = logging.getLogger("zenx")
 DEFAULT_URL = "https://zenx-ip.vampirenodes.in/"
@@ -42,8 +52,8 @@ def lease_embed(lease: Lease, title: str) -> discord.Embed:
         name=f"{len(port_set(lease.ports))} public ports", value=f"`{lease.ports}`", inline=False
     )
     card.add_field(name="Expires", value=f"<t:{lease.expires}:F> · <t:{lease.expires}:R>", inline=False)
-    card.set_footer(text=f"ZenX IP  •  {lease.name}")
-    return card
+    card.set_footer(text=lease.name)
+    return branded(card)
 
 
 def private_setup(row: Lease, command: str) -> tuple[discord.Embed, list[discord.File]]:
@@ -67,7 +77,7 @@ def show_leases(rows: list[Lease], page: int) -> discord.Embed:
     total = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
     if not 1 <= page <= total:
         raise Problem(f"Choose a page between 1 and {total}.")
-    card = discord.Embed(title="ZenX IP leases", colour=0x5865F2)
+    card = discord.Embed(title="IPv4 leases", colour=0x5865F2)
     if not rows:
         card.description = "No leases yet. Use /deploy for the next available group."
     for row in rows[(page - 1) * PAGE_SIZE : page * PAGE_SIZE]:
@@ -88,7 +98,7 @@ def show_leases(rows: list[Lease], page: int) -> discord.Embed:
             inline=False,
         )
     card.set_footer(text=f"Page {page} of {total}  •  {len(rows)} records")
-    return card
+    return branded(card)
 
 
 class Bot(discord.Client):
@@ -96,7 +106,9 @@ class Bot(discord.Client):
         self, service: Service, guild_id: int, log_id: int, required_guild_id: int = VAMPIRE_GUILD_ID
     ):
         super().__init__(
-            intents=discord.Intents(guilds=True), allowed_mentions=discord.AllowedMentions.none()
+            intents=discord.Intents(guilds=True),
+            allowed_mentions=discord.AllowedMentions.none(),
+            activity=discord.Activity(type=discord.ActivityType.watching, name=BRAND),
         )
         self.tree = app_commands.CommandTree(self)
         self.guild = discord.Object(id=guild_id)
@@ -134,6 +146,8 @@ class Bot(discord.Client):
         try:
             member = await guild.fetch_member(member_id)
         except discord.NotFound:
+            if guild_id == self.required_guild_id == VAMPIRE_GUILD_ID:
+                raise JoinRequired("The recipient must join Vampire Nodes first.") from None
             raise Problem(
                 f"The recipient must join **{label}** (server ID `{guild_id}`) first."
             ) from None
@@ -142,6 +156,8 @@ class Bot(discord.Client):
                 f"Discord could not verify {label} membership. Please try again later."
             ) from None
         if member.pending:
+            if guild_id == self.required_guild_id == VAMPIRE_GUILD_ID:
+                raise JoinRequired("Finish membership screening in Vampire Nodes.")
             raise Problem(f"The recipient must finish membership screening in **{label}** first.")
         if member.bot:
             raise Problem("Select a human member.")
@@ -173,6 +189,8 @@ class Bot(discord.Client):
             )
             card.add_field(name="Plan", value=PLAN, inline=False)
             card.add_field(name="Invites already spent", value=str(book.spent(member.id)))
+            if self.required_guild_id == VAMPIRE_GUILD_ID:
+                card.add_field(name="Membership verified", value=f"[Vampire Nodes]({INVITE_URL})")
             current = next((r for r in book.all() if r.owner == member.id and r.state == "active"), None)
             if current:
                 card.add_field(
@@ -181,13 +199,17 @@ class Bot(discord.Client):
                 )
             card.set_footer(text="Check your invite tracker and enter the verified lifetime total.")
             try:
-                post = await self.staff_channel().send(embed=card, view=Review(self))
+                post = await self.staff_channel().send(embed=branded(card), view=Review(self))
             except discord.HTTPException:
                 raise Problem("Couldn't reach the staff log. Please contact an administrator.") from None
             book.open_request(member.id, post.id, now)
-        await interaction.edit_original_response(
-            content="Your request went to the server staff. Keep DMs open for their reply.\n\n" + PLAN
+        receipt = request_card(
+            "IPv4 request received",
+            "Staff will check your invites. Keep DMs open for their reply.",
         )
+        if self.required_guild_id == VAMPIRE_GUILD_ID:
+            receipt.add_field(name="Required server", value=f"[Vampire Nodes]({INVITE_URL}) · Joined")
+        await interaction.edit_original_response(embed=receipt)
 
     async def finish_request(self, member_id: int, text: str):
         book = self.service.book
@@ -215,7 +237,11 @@ class Bot(discord.Client):
             with suppress(Problem, discord.HTTPException):
                 target = await self.member(owner)
                 await target.send(
-                    "Staff declined your IPv4 request. Check the invite requirements with them."
+                    embed=request_card(
+                        "IPv4 request declined",
+                        "Check the invite requirements with staff before submitting another request.",
+                        blocked=True,
+                    )
                 )
                 notified = True
             await interaction.edit_original_response(
@@ -255,7 +281,9 @@ class Bot(discord.Client):
             pending = None
             if action == "deploy" and owner != staff:
                 try:
-                    pending = await target.send("Staff are preparing your ZenX IPv4 connection…")
+                    pending = await target.send(
+                        f"**{BRAND}**\nStaff are preparing your IPv4 connection…"
+                    )
                 except discord.HTTPException:
                     raise Problem("The member can't receive DMs. No allocation was requested.") from None
             command = ""

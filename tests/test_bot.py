@@ -9,7 +9,7 @@ import discord
 from bot import IPV4_GUILD_ID, VAMPIRE_GUILD_ID, Bot, private_setup, show_leases
 from gateway import Problem
 from leases import Book, Lease, Service
-from review import Review, Verify
+from review import JoinRequired, Review, Verify, report
 from tests.test_leases import FakeGateway
 
 
@@ -42,6 +42,61 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     def command(self, name):
         return self.bot.tree.get_command(name, guild=self.bot.guild)
+
+    def assert_brand(self, card):
+        self.assertEqual(card.author.name, "ZenXCloud × VampireNodes")
+        self.assertEqual(card.author.url, "https://www.vampirenodes.com")
+        self.assertIn(
+            ("Provider", "[www.vampirenodes.com](https://www.vampirenodes.com)"),
+            [(field.name, field.value) for field in card.fields],
+        )
+
+    async def test_missing_member_gets_join_link_and_can_retry(self):
+        bot = Bot(self.service, IPV4_GUILD_ID, 20)
+        self.member.pending = False
+        main = SimpleNamespace(unavailable=False, fetch_member=AsyncMock(return_value=self.member))
+        missing = discord.NotFound(SimpleNamespace(status=404, reason="missing"), "unknown member")
+        other = SimpleNamespace(
+            unavailable=False, fetch_member=AsyncMock(side_effect=[missing, self.member])
+        )
+        bot.get_guild = {IPV4_GUILD_ID: main, VAMPIRE_GUILD_ID: other}.get
+        bot.staff_channel = lambda: self.channel
+        incoming = SimpleNamespace(
+            guild_id=None,
+            user=self.member,
+            channel=MagicMock(spec=discord.DMChannel),
+            response=AsyncMock(),
+            edit_original_response=AsyncMock(),
+        )
+        incoming.response.is_done = MagicMock(return_value=True)
+        with self.assertRaises(JoinRequired) as caught:
+            await bot.publish_request(incoming, "Request")
+        await report(
+            incoming,
+            discord.app_commands.CommandInvokeError(bot.tree.get_command("req"), caught.exception),
+        )
+        response = incoming.edit_original_response.await_args.kwargs
+        self.assert_brand(response["embed"])
+        self.assertIn("/req", response["embed"].description)
+        (button,) = response["view"].children
+        self.assertEqual(button.label, "Join Vampire Nodes")
+        self.assertEqual(button.url, "https://discord.gg/tKa9beGMFs")
+        self.assertEqual(button.style, discord.ButtonStyle.link)
+        self.channel.send.assert_not_awaited()
+        self.assertIsNone(self.book.request(1))
+        self.assertEqual(self.book.spent(1), 0)
+        await bot.publish_request(incoming, "Request")
+        self.assertEqual(self.book.requester(42), 1)
+        self.assert_brand(incoming.edit_original_response.await_args.kwargs["embed"])
+        self.assert_brand(self.channel.send.await_args.kwargs["embed"])
+
+    async def test_staff_membership_prompt_keeps_approval_private(self):
+        self.interaction.response.is_done = MagicMock(return_value=False)
+        await report(self.interaction, JoinRequired("Vampire Nodes"))
+        response = self.interaction.response.send_message.await_args.kwargs
+        self.assertTrue(response["ephemeral"])
+        self.assertIn("recipient", response["embed"].description)
+        self.assertEqual(response["view"].children[0].url, "https://discord.gg/tKa9beGMFs")
 
     async def test_guild_and_admin_checks(self):
         (dm,) = self.bot.tree.get_commands()
@@ -93,6 +148,9 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             "sensitive-install-placeholder", str(self.message.edit.await_args.kwargs["embed"].to_dict())
         )
         summary = self.interaction.edit_original_response.await_args.kwargs["embed"]
+        self.assert_brand(summary)
+        self.assert_brand(self.message.edit.await_args.kwargs["embed"])
+        self.assert_brand(show_leases(self.book.all(), 1))
         self.assertNotIn("sensitive-install-placeholder", str(summary.to_dict()))
         self.assertNotIn("sensitive-install-placeholder", str(self.log.edit.await_args))
         self.assertNotIn("sensitive-install-placeholder", str(show_leases(self.book.all(), 1).to_dict()))
