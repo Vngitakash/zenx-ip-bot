@@ -1,4 +1,4 @@
-"""Run with python bot.py or use python bot.py --check for a read-only preflight."""
+"""Start with python bot.py. Use --check or --check-discord for read-only diagnostics."""
 
 import argparse
 import asyncio
@@ -15,6 +15,7 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
+from discord_access import check_discord, register_commands, status
 from gateway import Gateway, Problem, api_base, port_set
 from leases import BASE_COST, Book, Lease, Service
 from review import (
@@ -474,8 +475,7 @@ class Bot(discord.Client):
 
     async def setup_hook(self):
         self.add_view(Review(self))
-        await self.tree.sync(guild=self.guild)
-        await self.tree.sync()
+        await register_commands(self.tree, self.guild, self.application_id)
         LOG.info("Registered server commands and DM requests.")
 
     async def on_ready(self):
@@ -501,15 +501,8 @@ async def expire(service: Service):
         await asyncio.sleep(60)
 
 
-async def run(check: bool):
+async def run(check: bool, discord_only: bool = False):
     load_dotenv(Path(__file__).with_name(".env"), interpolate=False)
-    key = required("API_KEY")
-    base = api_base(os.getenv("API_BASE_URL", DEFAULT_URL))
-    reseller = os.getenv("RESELLER_ID", "").strip()
-    auto = os.getenv("AUTO_FORWARD", "true").strip().lower()
-    if auto not in ("true", "false"):
-        raise Problem("Set AUTO_FORWARD to true or false.")
-    excluded = port_set(os.getenv("EXCLUDED_PORTS", ""))
     guild_id = int(os.getenv("GUILD_ID", str(IPV4_GUILD_ID)))
     required_guild_id = int(os.getenv("REQUIRED_GUILD_ID", str(VAMPIRE_GUILD_ID)))
     log_id = int(required("LOG_CHANNEL_ID"))
@@ -517,6 +510,16 @@ async def run(check: bool):
         raise Problem("Check the numeric server and staff channel IDs.")
     if guild_id == required_guild_id:
         raise Problem("The IPv4 and Vampire Nodes server IDs must be different.")
+    if discord_only:
+        await check_discord(required("DISCORD_TOKEN"), guild_id, required_guild_id, log_id)
+        return
+    key = required("API_KEY")
+    base = api_base(os.getenv("API_BASE_URL", DEFAULT_URL))
+    reseller = os.getenv("RESELLER_ID", "").strip()
+    auto = os.getenv("AUTO_FORWARD", "true").strip().lower()
+    if auto not in ("true", "false"):
+        raise Problem("Set AUTO_FORWARD to true or false.")
+    excluded = port_set(os.getenv("EXCLUDED_PORTS", ""))
     async with aiohttp.ClientSession() as session:
         gateway = Gateway(session, base, key, reseller, auto == "true")
         if check:
@@ -541,8 +544,14 @@ async def run(check: bool):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument(
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument(
         "--check", action="store_true", help="Validate API access without changing the gateway."
+    )
+    checks.add_argument(
+        "--check-discord",
+        action="store_true",
+        help="Check Discord login, both servers and staff channel access without changing anything.",
     )
     args = parser.parse_args()
     logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
@@ -553,7 +562,7 @@ def main():
         logger.propagate = False
     with suppress(KeyboardInterrupt):
         try:
-            asyncio.run(run(args.check))
+            asyncio.run(run(args.check, args.check_discord))
         except Problem as exc:
             raise SystemExit(str(exc)) from None
         except sqlite3.OperationalError:
@@ -566,6 +575,10 @@ def main():
             ) from None
         except discord.LoginFailure:
             raise SystemExit("Discord rejected DISCORD_TOKEN.") from None
+        except discord.HTTPException as exc:
+            raise SystemExit(
+                f"Discord connection failed ({status(exc)}). Run python bot.py --check-discord."
+            ) from None
         except Exception as exc:  # noqa: BLE001 - never log credentials or raw HTTP responses
             raise SystemExit(
                 f"Startup failed ({type(exc).__name__}). Check Discord access and settings."

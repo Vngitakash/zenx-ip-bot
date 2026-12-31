@@ -66,12 +66,28 @@ Run these commands in the bot directory on a host with Docker and the Compose pl
 
 ```sh
 docker compose build
+docker compose run --rm bot python bot.py --check-discord
 docker compose run --rm bot python bot.py --check
 docker compose up -d
 docker compose logs --tail=50 bot
 ```
 
 Look for the Discord connection and registration messages. Verify that `/leases` works as an administrator and send a test `/req` by DM. Decline the test request to verify delivery without creating a real allocation. After an update or configuration change, run `docker compose up -d --build`.
+
+### If the bot keeps restarting with Forbidden
+
+Run the following from your existing bot directory. This stops the restart loop while you check Discord. Expiry cleanup resumes on startup.
+
+```sh
+docker compose stop bot
+git pull --ff-only origin main
+docker compose build bot
+docker compose run --rm bot python bot.py --check-discord
+```
+
+Check that the application ID shown belongs to your bot. The diagnostic reads server and command access and checks staff channel permissions. It never sends messages, registers commands or touches the lease database. If a server is inaccessible, verify its ID and open the printed Discord installation link as a server manager. Authorize the same application on both servers. If the staff channel check fails, review its private channel permissions and `LOG_CHANNEL_ID`. Keep your token and API key private.
+
+Repeat the check and run `docker compose up -d` followed by `docker compose logs --tail=30 bot`. If command registration still fails, the bot reports which stage failed and the Discord error code.
 
 ### Start directly with Python
 
