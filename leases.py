@@ -259,12 +259,15 @@ class Service:
                 except Rejected:
                     self.book.forget(row.ref)
                     raise
-                except Uncertain:
+                except Uncertain as exc:
                     # Do not repeat a create request whose outcome is unknown.
+                    log.warning(
+                        "Checking unconfirmed lease %s without repeating creation. %s", row.ref, exc
+                    )
                     try:
                         row = self.recover(row, await self.gateway.nodes())
-                    except GatewayError:
-                        pass
+                    except GatewayError as check_error:
+                        log.warning("Could not verify lease %s. %s", row.ref, check_error)
                     if row.state == "active":
                         return row, ""
                     raise Problem(
@@ -321,7 +324,8 @@ class Service:
             except Rejected:
                 self.book.save(replace(row, updating=""))
                 raise
-            except Uncertain:
+            except Uncertain as exc:
+                log.warning("Checking unconfirmed port update for %s. %s", row.ref, exc)
                 actual = self.reconcile_change(row, await self.gateway.nodes())
                 if actual.extra == target:
                     return actual

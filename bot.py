@@ -5,6 +5,7 @@ import asyncio
 import io
 import logging
 import os
+import re
 import sqlite3
 import time
 from contextlib import suppress
@@ -16,8 +17,8 @@ from discord import app_commands
 from dotenv import load_dotenv
 
 from discord_access import check_discord, register_commands, status
-from gateway import Gateway, Problem, api_base, port_set
-from leases import BASE_COST, Book, Lease, Service
+from gateway import Gateway, Node, Problem, api_base, port_set
+from leases import BASE_COST, SLOTS, Book, Lease, Service
 from review import (
     ACTIONS,
     BRAND,
@@ -74,12 +75,57 @@ def private_setup(row: Lease, command: str) -> tuple[discord.Embed, list[discord
     return card, files
 
 
-def show_leases(rows: list[Lease], page: int) -> discord.Embed:
+def show_leases(rows: list[Lease], page: int, nodes: list[Node] | None = None) -> discord.Embed:
     total = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
     if not 1 <= page <= total:
         raise Problem(f"Choose a page between 1 and {total}.")
     card = discord.Embed(title="IPv4 leases", colour=0x5865F2)
-    if not rows:
+    verification = {}
+    if nodes is not None:
+        matched = set()
+        for row in rows:
+            candidates = [
+                node
+                for node in nodes
+                if node.name == row.name
+                or (row.node_id is not None and str(row.node_id) == str(node.id))
+            ]
+            if len(candidates) == 1 and row.matches(candidates[0]):
+                matched.add(str(candidates[0].id))
+                verification[row.ref] = "Gateway match"
+            elif candidates:
+                verification[row.ref] = "Gateway details differ"
+            else:
+                verification[row.ref] = "Absent from gateway"
+        card.description = (
+            f"**{len(nodes)}** visible gateway nodes · **{len(matched)}** matching bot records · "
+            f"**{len(nodes) - len(matched)}** unmatched"
+        )
+        unmatched = [node for node in nodes if str(node.id) not in matched]
+        if unmatched:
+            details = []
+            for node in unmatched[:5]:
+                # Never echo arbitrary external node names or the gateway's raw response.
+                label = (
+                    f"`{node.name}`"
+                    if re.fullmatch(r"zenx-[0-9]{2}-[0-9a-f]{12}", node.name)
+                    else "Other node"
+                )
+                groups = [str(n) for n, ports in SLOTS.items() if ports <= node.ports]
+                overlap = [str(n) for n, ports in SLOTS.items() if ports & node.ports]
+                if groups:
+                    detail = "Includes group " + ", ".join(groups[:3])
+                elif overlap:
+                    detail = "Overlaps group " + ", ".join(overlap[:3])
+                else:
+                    detail = "Outside base groups"
+                details.append(f"{label} · {detail} · {len(node.ports)} ports")
+            if len(unmatched) > 5:
+                details.append(f"Plus {len(unmatched) - 5} more in the dashboard.")
+            card.add_field(
+                name="Check in the dashboard before retrying", value="\n".join(details), inline=False
+            )
+    elif not rows:
         card.description = "No leases yet. Use /deploy for the next available group."
     for row in rows[(page - 1) * PAGE_SIZE : page * PAGE_SIZE]:
         if row.state == "held":
@@ -92,6 +138,8 @@ def show_leases(rows: list[Lease], page: int) -> discord.Embed:
             status = "Expired · removal pending, check logs"
         else:
             status = f"Expires <t:{row.expires}:R>"
+        if nodes is not None:
+            status += f"\n**{verification[row.ref]}** · `{row.name}`"
         ports = row.ports if len(row.ports) < 240 else row.ports[:230] + "…"
         card.add_field(
             name=f"{row.ref}  ·  {row.ip or row.name}",
@@ -439,9 +487,22 @@ class Bot(discord.Client):
             await self.approve(interaction, "renew", member.id, verified_invites)
 
         @server("leases", "Show members, IPv4s, port groups, lease IDs and expiry times")
-        async def leases(interaction: discord.Interaction, page: app_commands.Range[int, 1, 12] = 1):
+        @app_commands.describe(
+            verify="Compare leases with the live gateway without changing assignments"
+        )
+        async def leases(
+            interaction: discord.Interaction,
+            page: app_commands.Range[int, 1, 12] = 1,
+            verify: bool = False,
+        ):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            await interaction.edit_original_response(embed=show_leases(service.book.all(), page))
+            if verify:
+                async with service.lock:
+                    nodes = await service.gateway.nodes()
+                    card = show_leases(service.book.all(), page, nodes)
+            else:
+                card = show_leases(service.book.all(), page)
+            await interaction.edit_original_response(embed=card)
 
         @server(
             "release",

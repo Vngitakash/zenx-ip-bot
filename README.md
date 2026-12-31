@@ -123,10 +123,16 @@ All commands work only on the configured server except `/req`, which is DM-only.
 | `/deploy member:@Sam verified_invites:4` | Administrator or authorized reviewer | Buy the initial 20 ports. |
 | `/addports member:@Sam verified_invites:5 pairs:1` | Administrator or authorized reviewer | Spend one invite per extra pair. |
 | `/renew member:@Sam verified_invites:9` | Administrator or authorized reviewer | Spend four new invites before expiry. |
-| `/leases` | Administrator or authorized reviewer | Check current allocations, pending changes and held groups. Supports `page`. |
+| `/leases` | Administrator or authorized reviewer | Check local assignments even during a gateway outage. Use `verify:true` to compare them with the live gateway, or `page` to see more records. |
 | `/release lease_id:… tunnel_closed:true` | Administrator | Return a held or unconfirmed group to the pool after verification. Cannot delete an active lease. |
 
 Reviewers cannot approve their own assignments or grant access to other people. Direct commands use the same pricing and verification rules as the staff buttons. Approval records go to the staff channel without install commands or API keys.
+
+## If a deployment times out
+
+Use `/leases verify:true` before trying again. The bot checks node identity and assigned ports without changing anything. A visible gateway node can belong to a different customer or have been created outside Discord. Check the intended member and lease name. If the node exists and the member missed the DM, use **Connect** in the dashboard to deliver the setup command privately. For an unconfirmed lease, wait for reconciliation and check the gateway before releasing any reservation.
+
+Run `docker compose exec -T bot python bot.py --check` to test a read using the running container's settings. Temporary connection failures and selected gateway errors get one automatic retry on reads. The HTTP client never automatically repeats a write. After a lost creation response, the bot looks for the existing node by name and ports.
 
 ## Ports and expiry
 

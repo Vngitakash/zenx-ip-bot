@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 from aiohttp import web
@@ -24,6 +25,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.status = 200
         self.body = {}
         self.overview = {}
+        self.responses = []
         app = web.Application()
         app.router.add_route("*", "/{path:.*}", self.respond)
         self.server = TestServer(app, host="127.0.0.1")
@@ -40,6 +42,8 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def respond(self, request):
         body = await request.json() if request.can_read_body else None
         self.requests.append((request.method, request.path, request.headers.get("Authorization"), body))
+        if self.responses:
+            return self.responses.pop(0)
         if self.status == 302:
             raise web.HTTPFound("/redirect")
         if self.status == 204:
@@ -95,6 +99,94 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 await self.api.nodes()
             self.assertNotIn("sensitive-error-text", str(caught.exception))
         self.assertEqual(len(self.requests), 4)
+
+    async def test_transient_reads_retry_once_and_keep_existing_allocations(self):
+        self.responses = [
+            web.Response(status=502, text="private"),
+            web.json_response(
+                {
+                    "nodes": {
+                        str(i): {"id": str(i), "name": "test", "assigned_ports": port_group(i)}
+                        for i in range(11, 14)
+                    }
+                }
+            ),
+        ]
+        with (
+            patch("gateway.asyncio.sleep", new_callable=AsyncMock) as pause,
+            self.assertLogs("zenx.gateway") as logs,
+        ):
+            nodes = await self.api.nodes()
+        self.assertEqual(len(nodes), 3)
+        self.assertEqual(self.requests[0], self.requests[1])
+        self.assertEqual([r[0] for r in self.requests], ["GET", "GET"])
+        pause.assert_awaited_once()
+        self.assertNotIn("private", str(logs.output))
+        self.assertIn("GET /api/nodes", str(logs.output))
+
+    async def test_repeated_failure_stops_and_does_not_spend_invites(self):
+        self.status = 504
+        with tempfile.TemporaryDirectory() as temp:
+            book = Book(Path(temp) / "test.db", "test")
+            try:
+                service = Service(book, self.api, set())
+                with (
+                    patch("gateway.asyncio.sleep", new_callable=AsyncMock),
+                    self.assertLogs("zenx.gateway"),
+                    self.assertRaisesRegex(Uncertain, "HTTP 504"),
+                ):
+                    await service.deploy(1, 2, 4)
+                self.assertEqual([r[0] for r in self.requests], ["GET", "GET"])
+                self.assertEqual(book.spent(1), 0)
+                self.assertFalse(book.all())
+            finally:
+                book.close()
+
+    async def test_writes_are_never_retried_after_uncertain_response(self):
+        self.status = 503
+        for operation in (
+            self.api.create("test", port_group(14)),
+            self.api.assign("test", port_group(14)),
+            self.api.delete("test"),
+        ):
+            with self.assertRaisesRegex(Uncertain, "HTTP 503"):
+                await operation
+        self.assertEqual(
+            [r[1] for r in self.requests], ["/api/nodes", "/api/nodes/assign", "/api/nodes/delete"]
+        )
+
+    async def test_read_errors_are_specific_without_leaking_gateway_content(self):
+        for response, reason in (
+            (web.Response(text="<html>private</html>", content_type="text/html"), "HTML"),
+            (web.Response(text="private", content_type="application/json"), "invalid JSON"),
+            (web.Response(status=403, headers={"cf-mitigated": "challenge"}), "Cloudflare challenge"),
+            (web.Response(status=429), "rate limited"),
+        ):
+            self.responses = [response]
+            with self.assertRaisesRegex(Uncertain, reason) as err:
+                await self.api.nodes()
+            self.assertIn("GET /api/nodes", str(err.exception))
+            self.assertNotIn("private", str(err.exception))
+        self.assertEqual(len(self.requests), 4)
+
+    async def test_transport_errors_are_classified_and_redacted(self):
+        cases = (
+            (TimeoutError("sensitive"), "timed out", 2),
+            (aiohttp.ClientConnectorDNSError(None, OSError("sensitive")), "DNS", 2),
+            (aiohttp.ClientConnectorCertificateError(None, ValueError("sensitive")), "TLS", 1),
+            (aiohttp.ServerDisconnectedError("sensitive"), "connection", 2),
+            (aiohttp.ClientPayloadError("sensitive"), "incomplete", 2),
+        )
+        for failure, reason, attempts in cases:
+            with (
+                patch.object(self.session, "request", side_effect=failure) as send,
+                patch("gateway.asyncio.sleep", new_callable=AsyncMock),
+                patch("gateway.LOG.warning"),
+                self.assertRaisesRegex(Uncertain, reason) as err,
+            ):
+                await self.api.nodes()
+            self.assertEqual(send.call_count, attempts)
+            self.assertNotIn("sensitive", str(err.exception))
 
     async def test_reserved_and_other_400(self):
         self.status = 400

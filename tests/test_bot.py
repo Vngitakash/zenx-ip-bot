@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 
 from bot import IPV4_GUILD_ID, VAMPIRE_GUILD_ID, Bot, private_setup, show_leases
-from gateway import Problem
+from gateway import Node, Problem, port_group, port_set
 from leases import Book, Lease, Service
 from review import JoinRequired, Review, Verify, report
 from tests.test_leases import FakeGateway
@@ -53,6 +53,33 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.book, "all", side_effect=read):
             await self.command("leases").callback(self.interaction)
         self.interaction.edit_original_response.assert_awaited_once()
+
+    async def test_three_leases_four_nodes_verification_is_read_only(self):
+        for owner in (10, 11, 12):
+            await self.service.deploy(owner, 2, 4)
+        gateway = self.service.gateway
+        gateway.live["untracked"] = Node("untracked", "private name", port_set(port_group(14)))
+        original = self.book.all()
+        await self.command("leases").callback(self.interaction, verify=True)
+        card = self.interaction.edit_original_response.await_args.kwargs["embed"]
+        self.assertIn("**4** visible", card.description)
+        self.assertIn("**3** matching", card.description)
+        self.assertIn("**1** unmatched", card.description)
+        self.assertIn("Includes group 14", card.fields[0].value)
+        self.assertNotIn("private name", str(card.to_dict()))
+        self.assertEqual(self.book.all(), original)
+        self.assertEqual(len(gateway.creates), 3)
+        self.assertFalse(gateway.deleted)
+        self.assertEqual(self.book.spent(13), 0)
+
+    async def test_gateway_comparison_distinguishes_absent_or_changed_ports(self):
+        row, _ = await self.service.deploy(1, 2, 4)
+        missing = show_leases([row], 1, [])
+        self.assertIn("Absent from gateway", missing.fields[0].value)
+        changed = show_leases([row], 1, [Node(row.node_id, row.name, {11})])
+        self.assertIn("Gateway details differ", changed.fields[1].value)
+        self.assertIn("Overlaps group 11", changed.fields[0].value)
+        self.assertIn(row.name, changed.fields[0].value)
 
     async def test_timeout_diagnostics_hide_arguments(self):
         self.interaction.data = {"name": "req", "options": [{"value": "private-message"}]}

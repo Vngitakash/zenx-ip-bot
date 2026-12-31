@@ -1,11 +1,17 @@
 """Small client for the Hosting Shared Reseller API. Never log raw responses."""
 
+import asyncio
+import logging
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 from typing import Any
 from urllib.parse import urlsplit
 
 import aiohttp
+
+LOG = logging.getLogger("zenx.gateway")
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=25, connect=8, sock_read=18)
+TEMPORARY_CODES = {408, 502, 503, 504, 520, 521, 522, 523, 524}
 
 
 class Problem(Exception):
@@ -26,6 +32,10 @@ class Rejected(GatewayError):
 
 class Uncertain(GatewayError):
     """A write may already have reached the gateway."""
+
+
+class TemporaryFailure(Uncertain):
+    """Safe to retry only when the original request was a read."""
 
 
 class UnknownCollection(Uncertain):
@@ -158,19 +168,50 @@ class Gateway:
 
     async def _request(self, method: str, path: str, payload: dict | None = None) -> Any:
         try:
+            return await self._send(method, path, payload)
+        except TemporaryFailure as exc:
+            if method != "GET":
+                raise
+            LOG.warning("%s Retrying this read once.", exc)
+        await asyncio.sleep(1)
+        return await self._send(method, path, payload)
+
+    async def _send(self, method: str, path: str, payload: dict | None) -> Any:
+        operation = f"{method} /api{path}"
+        try:
             async with self.session.request(
                 method,
                 self.base + path,
                 headers=self.headers,
                 json=payload,
                 allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=12),
+                timeout=REQUEST_TIMEOUT,
             ) as response:
                 status = response.status
+                if response.headers.get("cf-mitigated") == "challenge":
+                    raise Uncertain(
+                        f"{operation} received a Cloudflare challenge (HTTP {status}). "
+                        "Ask the gateway operator to check API access for this VPS."
+                    )
                 if status == 401:
-                    raise Rejected("The gateway rejected API_KEY.")
+                    raise Rejected(f"{operation} returned HTTP 401. Check API_KEY.")
                 if status == 403:
-                    raise Rejected("The API key lacks permission. Check the reseller pool.")
+                    raise Rejected(
+                        f"{operation} returned HTTP 403. Check gateway access and key permissions."
+                    )
+                if status == 429:
+                    raise Uncertain(
+                        f"{operation} was rate limited (HTTP 429). Wait before checking again."
+                    )
+                if 300 <= status < 400:
+                    raise Uncertain(
+                        f"{operation} redirected (HTTP {status}). Check API_BASE_URL. "
+                        "The bot does not forward credentials through redirects."
+                    )
+                if status in TEMPORARY_CODES:
+                    raise TemporaryFailure(
+                        f"{operation} returned HTTP {status}. Gateway temporarily unavailable."
+                    )
                 if status == 400:
                     try:
                         body = await response.json(content_type=None)
@@ -195,20 +236,57 @@ class Gateway:
                         "The gateway refused the request. Check the pool, ports and reseller ID."
                     )
                 if not 200 <= status < 300:
-                    raise Uncertain(
-                        f"Gateway returned HTTP {status}. Check the gateway before retrying."
-                    )
+                    raise Uncertain(f"{operation} returned HTTP {status}. Check the gateway.")
                 if path in ("/nodes/delete", "/nodes/assign") and (
                     status == 204 or response.content_length == 0
                 ):
                     return None
-                body = await response.json(content_type=None)
+                try:
+                    body = await response.json(content_type=None)
+                except ValueError:
+                    # Describe the format, never the page or any tokens in the body.
+                    prefix = (await response.read())[:100].lstrip().lower()
+                    if response.content_type == "text/html" or prefix.startswith(
+                        (b"<html", b"<!doctype")
+                    ):
+                        raise Uncertain(
+                            f"{operation} returned HTML (HTTP {status}). "
+                            "Check the dashboard URL and reverse proxy."
+                        ) from None
+                    raise Uncertain(
+                        f"{operation} returned invalid JSON (HTTP {status}). "
+                        "Check the gateway response format."
+                    ) from None
                 if isinstance(body, dict) and (body.get("error") or body.get("success") is False):
-                    raise Uncertain("The gateway did not confirm the operation.")
+                    raise Uncertain(f"{operation} returned an API error (HTTP {status}).")
                 return body
-        except (TimeoutError, aiohttp.ClientError, ValueError):
+        except aiohttp.ClientConnectorDNSError:
+            raise TemporaryFailure(
+                f"{operation} could not resolve the gateway hostname. Check Docker DNS."
+            ) from None
+        except aiohttp.ClientSSLError:
             raise Uncertain(
-                "Gateway unreachable or invalid response. Check connectivity and API URL."
+                f"{operation} failed TLS verification. Check the certificate and VPS clock."
+            ) from None
+        except TimeoutError:
+            raise TemporaryFailure(
+                f"{operation} timed out. Check VPS connectivity and gateway response time."
+            ) from None
+        except aiohttp.ClientPayloadError:
+            raise TemporaryFailure(
+                f"{operation} received an incomplete or corrupted response."
+            ) from None
+        except aiohttp.ClientConnectionError:
+            raise TemporaryFailure(
+                f"{operation} could not establish or keep a connection to the gateway."
+            ) from None
+        except (aiohttp.InvalidURL, ValueError):
+            raise Uncertain(
+                f"{operation} could not prepare the request. Check API_BASE_URL and the key format."
+            ) from None
+        except aiohttp.ClientError as exc:
+            raise Uncertain(
+                f"{operation} failed ({type(exc).__name__}). Check the gateway and proxy."
             ) from None
 
     async def nodes(self) -> list[Node]:
