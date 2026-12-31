@@ -1,0 +1,10 @@
+# Optional code update using the bot image built by this project on the same VPS.
+# Keep /app/data on the original leases volume from compose.yaml.
+services:
+  bot:
+    volumes:
+      - ./bot.py:/app/bot.py:ro
+      - ./discord_access.py:/app/discord_access.py:ro
+      - ./gateway.py:/app/gateway.py:ro
+      - ./leases.py:/app/leases.py:ro
+      - ./review.py:/app/review.py:ro

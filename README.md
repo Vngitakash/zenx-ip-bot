@@ -30,6 +30,16 @@ docker compose logs --tail=50 -f bot
 
 Look for `Dashboard delivery complete` in the logs. It shows the number of messages with a token, messages with instructions only and skipped deliveries. Press Ctrl+C to stop viewing logs while the bot keeps running. Successful deliveries are recorded by lease ID so restarts do not send them again. If a member had DMs disabled, they can enable them and use `/dashboard` in a DM to the bot.
 
+### If Docker Hub times out during an update
+
+If this VPS already built the bot and still has its image, the dashboard update can reuse it. Run this in the same directory and Compose project as the previous installation. The command loads five Python files read-only and keeps the same `.env` and `leases` volume. It skips the image build and pull.
+
+```sh
+cd ~/zenx-ip-bot && git pull --ff-only origin main && docker compose -f compose.yaml -f compose.cached.yaml up -d --no-build --pull never --force-recreate bot && docker compose logs --tail=50 -f bot
+```
+
+Keep the source files in place while using this option. Run the same command after pulling further code changes. Once Docker Hub is reachable, use `docker compose up -d --build bot` to put the updated code in the image. A fresh installation or a change to the Dockerfile or Python dependencies requires a build. Keep the existing database volume to preserve assignments and delivery records.
+
 ## Dashboard login for members
 
 Open the [ZenX IP dashboard](https://zenx-ip.vampirenodes.in/), select **Node / Reseller** and paste the **node token** from your private setup message. Keep it private. You can send `/dashboard` in a DM to the bot to retrieve your own active lease's login again. No reinstall is needed.
