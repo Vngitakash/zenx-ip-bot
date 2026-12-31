@@ -111,6 +111,9 @@ class Book:
             db.execute("""CREATE TABLE IF NOT EXISTS dashboard_delivery (
                 ref TEXT PRIMARY KEY, state TEXT NOT NULL
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS deletion_attempts (
+                ref TEXT PRIMARY KEY, node_id TEXT NOT NULL, expires INTEGER NOT NULL, ports TEXT NOT NULL
+            )""")
             db.commit()
         except BaseException:
             db.close()
@@ -159,6 +162,7 @@ class Book:
                     (row.owner, row.paid),
                 )
             self.db.execute("DELETE FROM dashboard_delivery WHERE ref=?", (ref,))
+            self.clear_deletion(ref)
             self.db.execute("DELETE FROM leases WHERE ref=?", (ref,))
             self.db.commit()
         except BaseException:
@@ -177,6 +181,21 @@ class Book:
         if state not in {"sending", "delivered", "instructions", "failed"}:
             raise ValueError("Invalid delivery state.")
         self.db.execute("INSERT OR REPLACE INTO dashboard_delivery VALUES (?,?)", (ref, state))
+
+    def record_deletion(self, row: Lease):
+        self.db.execute(
+            "INSERT OR REPLACE INTO deletion_attempts VALUES (?,?,?,?)",
+            (row.ref, str(row.node_id), row.expires, row.ports),
+        )
+
+    def deletion_attempted(self, row: Lease) -> bool:
+        saved = self.db.execute(
+            "SELECT node_id,expires,ports FROM deletion_attempts WHERE ref=?", (row.ref,)
+        ).fetchone()
+        return saved == (str(row.node_id), row.expires, row.ports)
+
+    def clear_deletion(self, ref: str):
+        self.db.execute("DELETE FROM deletion_attempts WHERE ref=?", (ref,))
 
     def set_staff(self, member: int, allow: bool) -> None:
         query = "INSERT OR IGNORE INTO staff VALUES (?)" if allow else "DELETE FROM staff WHERE member=?"
@@ -352,6 +371,53 @@ class Service:
                     "Port change unconfirmed. Check /leases and the gateway before retrying."
                 ) from None
             return self.book.save(updated)
+
+    async def delete_ip(self, confirmed: Lease) -> Lease:
+        """End only the allocation shown to the admin. Keep its ports held until /release."""
+        async with self.lock:
+            row = self.current(confirmed.owner)
+            if row != confirmed or row.node_id is None:
+                raise Problem("The lease changed. Check /leases and start /deleteip again.")
+
+            def candidates(nodes: list[Node]) -> list[Node]:
+                return [n for n in nodes if str(n.id) == str(row.node_id) or n.name == row.name]
+
+            def hold() -> Lease:
+                ended = self.book.save(replace(row, state="held", expires=int(self.clock())))
+                self.book.clear_deletion(row.ref)
+                return ended
+
+            found = candidates(await self.gateway.nodes())
+            if self.current(row.owner) != confirmed:
+                raise Problem("The lease changed during verification. Check /leases.")
+            if not found and self.book.deletion_attempted(row):
+                # An earlier confirmed POST lost its reply and inventory was unavailable.
+                # Finish that exact lease locally, without issuing a second POST.
+                return hold()
+            if len(found) != 1 or not row.matches(found[0]):
+                raise Problem(
+                    "No unique gateway match for this lease. Nothing deleted. Check /leases verify:true."
+                )
+            self.book.record_deletion(row)
+            try:
+                await self.gateway.delete(row.node_id)
+            except Rejected:
+                self.book.clear_deletion(row.ref)
+                raise
+            except Uncertain:
+                # A lost POST reply can mean success. Never repeat a deletion on a timeout.
+                try:
+                    remaining = candidates(await self.gateway.nodes())
+                except GatewayError:
+                    raise Problem(
+                        "Deletion unconfirmed. When the gateway returns, check /leases verify:true. "
+                        "Use /deleteip again to finish the removal."
+                    ) from None
+                if remaining:
+                    raise Problem(
+                        "Deletion unconfirmed. The node is still listed. Check /leases verify:true."
+                    ) from None
+            return hold()
 
     async def sweep(self) -> None:
         async with self.lock:

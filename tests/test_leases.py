@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 from gateway import (
     Node,
@@ -149,6 +150,121 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
             await self.service.release(row.ref, False)
         await self.service.release(row.ref, True)
         self.assertEqual(self.service.available([])[0], 11)
+
+    async def test_manual_delete_isolates_one_of_three_and_holds_all_ports(self):
+        self.api.live["main"] = Node("main", "gateway-main", {25570, 25571}, "203.0.113.3")
+        for owner in (1, 3, 4):
+            await self.service.deploy(owner, 2, 4)
+        row = await self.service.addports(3, 6, pairs=2)
+        before = dict(self.api.live)
+        del before[row.node_id]
+        results = await asyncio.gather(
+            self.service.delete_ip(row), self.service.delete_ip(row), return_exceptions=True
+        )
+        self.assertEqual(sum(isinstance(x, Problem) for x in results), 1)
+        self.assertEqual(self.api.deleted, [row.node_id])
+        self.assertEqual(self.api.live, before)
+        self.db.close()
+        self.start_service()
+        await self.service.sweep()
+        held = self.db.get(row.ref)
+        self.assertEqual((held.state, held.expires), ("held", self.now))
+        self.assertEqual(self.db.spent(3), 6)
+        self.assertNotIn(row.slot, self.service.available([]))
+        self.assertTrue(port_set(row.extra).isdisjoint(port_set(self.service.extras([], 2))))
+        with self.assertRaises(Problem):
+            self.service.current(3)
+        with self.assertRaises(Problem):
+            await self.service.release(row.ref, False)
+        await self.service.release(row.ref, True)
+        self.assertEqual(self.db.spent(3), 6)
+        self.assertIn(row.slot, self.service.available([]))
+        self.assertEqual(self.service.extras([], 2), row.extra)
+        replacement, _ = await self.service.deploy(3, 2, 10)
+        with self.assertRaises(Problem):
+            await self.service.delete_ip(row)
+        self.assertEqual(self.service.current(3), replacement)
+        self.assertEqual(self.api.deleted, [row.node_id])
+
+    async def test_manual_delete_refuses_missing_ambiguous_changed_or_expired_nodes(self):
+        row, _ = await self.service.deploy(1, 2, 4)
+        node = self.api.live[row.node_id]
+        for inventory in (
+            [],
+            [replace(node, id="other")],
+            [replace(node, name="main")],
+            [replace(node, ports={25570})],
+            [node, replace(node, id="other")],
+        ):
+            self.api.live = {n.id: n for n in inventory}
+            with self.assertRaises(Problem):
+                await self.service.delete_ip(row)
+            self.assertEqual(self.db.get(row.ref), row)
+        self.api.live = {node.id: node}
+        changed = await self.service.addports(1, 5)
+        with self.assertRaises(Problem):
+            await self.service.delete_ip(row)
+        self.now = changed.expires
+        with self.assertRaises(Problem):
+            await self.service.delete_ip(changed)
+        self.assertFalse(self.api.deleted)
+
+    async def test_manual_delete_handles_lost_response_without_second_post(self):
+        row, _ = await self.service.deploy(1, 2, 4)
+        delete = self.api.delete
+
+        async def lost(node_id):
+            await delete(node_id)
+            raise Uncertain("Response lost")
+
+        with patch.object(self.api, "delete", side_effect=lost) as send:
+            held = await self.service.delete_ip(row)
+            send.assert_awaited_once_with(row.node_id)
+        self.assertEqual(held.state, "held")
+        self.assertEqual(self.api.deleted, [row.node_id])
+
+    async def test_manual_delete_preserves_lease_on_rejection_and_unconfirmed_failure(self):
+        row, _ = await self.service.deploy(1, 2, 4)
+        for error in (Rejected(), Uncertain()):
+            with patch.object(self.api, "delete", side_effect=error) as send:
+                with self.assertRaises(Problem):
+                    await self.service.delete_ip(row)
+                send.assert_awaited_once_with(row.node_id)
+            self.assertEqual(self.db.get(row.ref), row)
+            self.assertEqual(self.db.deletion_attempted(row), isinstance(error, Uncertain))
+        self.api.fail_delete = True
+        inventory = AsyncMock(side_effect=[list(self.api.live.values()), Uncertain()])
+        with patch.object(self.api, "nodes", inventory), self.assertRaisesRegex(Problem, "unconfirmed"):
+            await self.service.delete_ip(row)
+        self.assertEqual(self.api.deleted, [row.node_id])
+        self.assertEqual(self.db.get(row.ref), row)
+
+    async def test_manual_delete_recovers_after_lost_reply_and_offline_restart(self):
+        row, _ = await self.service.deploy(1, 2, 4)
+        other, _ = await self.service.deploy(3, 2, 4)
+        delete = self.api.delete
+
+        async def disconnect(node_id):
+            await delete(node_id)
+            raise Uncertain("No reply")
+
+        with (
+            patch.object(self.api, "delete", side_effect=disconnect),
+            patch.object(self.api, "nodes", side_effect=[list(self.api.live.values()), Uncertain()]),
+            self.assertRaisesRegex(Problem, "unconfirmed"),
+        ):
+            await self.service.delete_ip(row)
+        self.db.close()
+        self.start_service()
+        self.assertTrue(self.db.deletion_attempted(row))
+        self.assertFalse(self.db.deletion_attempted(other))
+        self.assertFalse(self.db.deletion_attempted(replace(row, expires=row.expires + PERIOD)))
+        self.assertFalse(self.db.deletion_attempted(replace(row, extra="20000-20001")))
+        self.assertFalse(self.db.deletion_attempted(replace(row, node_id="different")))
+        self.assertEqual((await self.service.delete_ip(row)).state, "held")
+        self.assertFalse(self.db.deletion_attempted(row))
+        self.assertEqual(self.api.deleted, [row.node_id])
+        self.assertEqual(self.service.current(3), other)
 
     async def test_delete_retries_and_ignores_changed_resource(self):
         first, _ = await self.service.deploy(1, 2, 4)

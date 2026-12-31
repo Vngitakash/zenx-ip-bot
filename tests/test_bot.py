@@ -11,7 +11,7 @@ import discord
 from bot import IPV4_GUILD_ID, VAMPIRE_GUILD_ID, Bot, private_setup, show_leases
 from gateway import Node, Problem, port_group, port_set
 from leases import Book, Lease, Service
-from review import JoinRequired, Review, Verify, report
+from review import ConfirmDeletion, JoinRequired, Review, Verify, report
 from tests.test_leases import FakeGateway
 
 
@@ -180,7 +180,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dm.to_dict(self.bot.tree)["contexts"], [1])
         commands = self.bot.tree.get_commands(guild=self.bot.guild)
         self.assertEqual(
-            {c.name for c in commands}, {"staff", "deploy", "leases", "renew", "release", "addports"}
+            {c.name for c in commands},
+            {"staff", "deploy", "leases", "renew", "release", "addports", "deleteip"},
         )
         for command in commands:
             self.assertTrue(command.guild_only)
@@ -189,7 +190,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(discord.app_commands.CheckFailure):
                 await command._check_can_run(self.interaction)
             self.book.set_staff(2, True)
-            if command.name in ("staff", "release"):
+            if command.name in ("staff", "release", "deleteip"):
                 self.assertTrue(command.default_permissions.administrator)
                 with self.assertRaises(discord.app_commands.CheckFailure):
                     await command._check_can_run(self.interaction)
@@ -201,6 +202,108 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 await command._check_can_run(self.interaction)
             self.interaction.guild_id = 10
             self.book.set_staff(2, False)
+
+    async def prompt_delete(self):
+        await self.command("deleteip").callback(self.interaction, self.member)
+        prompt = self.interaction.response.send_message.await_args.kwargs
+        self.assertTrue(prompt["ephemeral"])
+        self.assertIsInstance(prompt["view"], ConfirmDeletion)
+        self.assertEqual(prompt["view"].timeout, 60)
+        self.assertIn("60 seconds", prompt["embed"].description)
+        self.interaction.type = discord.InteractionType.component
+        self.interaction.response.is_done = MagicMock(return_value=True)
+        return prompt["view"]
+
+    async def test_deleteip_private_confirmation_staff_audit_and_owner_dm(self):
+        await self.service.deploy(1, 2, 4)
+        row = await self.service.addports(1, 5)
+        view = await self.prompt_delete()
+        prompt = str(self.interaction.response.send_message.await_args.kwargs["embed"].to_dict())
+        for expected in ("<@1>", row.ref, row.ports, "22 public ports"):
+            self.assertIn(expected, prompt)
+        self.assertFalse(self.service.gateway.deleted)
+        await view.confirm.callback(self.interaction)
+        self.interaction.response.edit_message.assert_awaited_once()
+        self.assertIsNone(self.interaction.response.edit_message.await_args.kwargs["view"])
+        self.assertEqual(self.service.gateway.deleted, [row.node_id])
+        self.assertEqual(self.book.get(row.ref).state, "held")
+        self.member.send.assert_awaited_once()
+        dm = self.member.send.await_args.kwargs["embed"]
+        self.assert_brand(dm)
+        self.assertIn(row.ref, dm.description)
+        self.assertIn("22 ports", dm.description)
+        self.channel.send.assert_awaited_once()
+        audit = self.channel.send.await_args.args[0]
+        for expected in ("<@1>", "<@2>", row.ref, "22 ports"):
+            self.assertIn(expected, audit)
+        outcome = self.interaction.edit_original_response.await_args.kwargs["content"]
+        self.assertIn(f"/release lease_id:{row.ref} tunnel_closed:true", outcome)
+        for text in (prompt, outcome, audit, str(dm.to_dict())):
+            self.assertNotIn("test-login-", text)
+            self.assertNotIn("sensitive-install-placeholder", text)
+        with self.assertRaises(Problem):
+            await view.confirm.callback(self.interaction)
+        self.assertEqual(self.service.gateway.deleted, [row.node_id])
+        await self.bot.deliver_existing_dashboards()
+        self.member.send.assert_awaited_once()
+
+    async def test_deleteip_rechecks_invoker_guild_permission_and_cancel(self):
+        row, _ = await self.service.deploy(1, 2, 4)
+        view = await self.prompt_delete()
+        self.book.set_staff(2, True)
+        for user, guild, admin in [(9, 10, True), (2, 11, True), (2, 10, False)]:
+            self.interaction.user = SimpleNamespace(id=user)
+            self.interaction.guild_id = guild
+            self.interaction.permissions = discord.Permissions(administrator=admin)
+            with self.assertRaises(Problem):
+                await view.confirm.callback(self.interaction)
+        self.interaction.permissions = discord.Permissions(administrator=True)
+        await view.cancel.callback(self.interaction)
+        with self.assertRaises(Problem):
+            await view.confirm.callback(self.interaction)
+        self.assertEqual(self.book.get(row.ref), row)
+        self.assertFalse(self.service.gateway.deleted)
+        self.member.send.assert_not_awaited()
+        self.channel.send.assert_not_awaited()
+
+    async def test_deleteip_expiry_and_renewal_invalidate_confirmation(self):
+        with self.assertRaises(Problem):
+            await self.command("deleteip").callback(self.interaction, self.member)
+        await self.service.deploy(1, 2, 4)
+        view = await self.prompt_delete()
+        view.deadline = 0
+        with self.assertRaises(Problem):
+            await view.confirm.callback(self.interaction)
+        await view.on_timeout()
+        self.assertIsNone(self.interaction.edit_original_response.await_args.kwargs["view"])
+        view = await self.prompt_delete()
+        renewed = await self.service.renew(1, 8)
+        with self.assertRaises(Problem) as error:
+            await view.confirm.callback(self.interaction)
+        await view.on_error(self.interaction, error.exception, view.confirm)
+        self.assertIn("changed", self.interaction.edit_original_response.await_args.kwargs["content"])
+        self.assertEqual(self.book.get(renewed.ref), renewed)
+        self.assertFalse(self.service.gateway.deleted)
+        self.member.send.assert_not_awaited()
+        self.channel.send.assert_not_awaited()
+
+    async def test_deleteip_reports_discord_failures_without_repeating_deletion(self):
+        row, _ = await self.service.deploy(1, 2, 4)
+        view = await self.prompt_delete()
+        self.member.send.side_effect = discord.Forbidden(
+            SimpleNamespace(status=403, reason="closed"), "blocked"
+        )
+        self.channel.send.side_effect = discord.Forbidden(
+            SimpleNamespace(status=403, reason="closed"), "blocked"
+        )
+        with self.assertLogs("zenx", "INFO") as entries:
+            await view.confirm.callback(self.interaction)
+        self.assertIn(row.ref, str(entries.output))
+        content = self.interaction.edit_original_response.await_args.kwargs["content"]
+        self.assertIn("Staff log delivery failed", content)
+        self.assertIn("could not receive a DM", content)
+        self.assertEqual(self.service.gateway.deleted, [row.node_id])
+        self.assertEqual(self.book.get(row.ref).state, "held")
 
     async def test_dm_request_approval_and_duplicate_protection(self):
         incoming = SimpleNamespace(

@@ -24,6 +24,7 @@ from review import (
     BRAND,
     INVITE_URL,
     PLAN,
+    ConfirmDeletion,
     JoinRequired,
     Review,
     branded,
@@ -505,6 +506,59 @@ class Bot(discord.Client):
                     card.description += "\nThe change succeeded, but the member could not receive a DM."
             await interaction.edit_original_response(embed=card)
 
+    async def delete_ip(
+        self, interaction: discord.Interaction, member: discord.Member, confirmed: Lease
+    ):
+        self.require_staff(interaction, admin_only=True)
+        if member.id != confirmed.owner or member.bot:
+            raise Problem("The recipient does not match the confirmed allocation.")
+        LOG.info("Admin %s confirmed removal of lease %s.", interaction.user.id, confirmed.ref)
+        # Use the same lock order as startup delivery. A revoked token must not be sent afterward.
+        async with self.dashboard_lock, self.review_lock:
+            ended = await self.service.delete_ip(confirmed)
+
+        count = len(port_set(ended.ports))
+        audit = (
+            f"**IPv4 allocation deleted** · <@{ended.owner}> by <@{interaction.user.id}>\n"
+            f"Lease `{ended.ref}` · {count} ports held · node token revoked."
+        )
+        LOG.info(
+            "Admin %s deleted IPv4 lease %s for member %s. %d ports held.",
+            interaction.user.id,
+            ended.ref,
+            ended.owner,
+            count,
+        )
+        reply = [
+            audit,
+            (
+                "After verifying the old tunnel is closed, run "
+                f"`/release lease_id:{ended.ref} tunnel_closed:true` to make these ports available."
+            ),
+        ]
+        try:
+            await self.staff_channel().send(audit)
+        except (Problem, discord.HTTPException):
+            LOG.warning("Could not log the deletion of lease %s in the staff channel.", ended.ref)
+            reply.append("Staff log delivery failed. Check the channel permissions.")
+
+        notice = discord.Embed(
+            title="IPv4 allocation removed",
+            description=(
+                f"A server administrator ended your lease `{ended.ref}`. "
+                f"Your {count} ports and node token have been revoked. "
+                "Contact server staff if you have questions."
+            ),
+            colour=0xE05353,
+        )
+        try:
+            await member.send(embed=branded(notice))
+        except discord.HTTPException:
+            reply.append("The member could not receive a DM.")
+        else:
+            reply.append("Member notified by DM.")
+        await interaction.edit_original_response(content="\n".join(reply))
+
     def register(self):
         tree = self.tree
         service = self.service
@@ -625,6 +679,26 @@ class Bot(discord.Client):
             await interaction.edit_original_response(embed=card)
 
         @server(
+            "deleteip", "End a member's IPv4 lease and revoke all its ports and token", admin_only=True
+        )
+        @app_commands.describe(member="Member whose active IPv4 allocation you want to remove")
+        async def deleteip(interaction: discord.Interaction, member: discord.Member):
+            self.require_staff(interaction, admin_only=True)
+            if member.bot:
+                raise Problem("Select a human member.")
+            row = service.current(member.id)
+            card = lease_embed(row, "Delete this IPv4 allocation?")
+            card.colour = discord.Colour.red()
+            card.description = (
+                f"This will disconnect the node assigned to <@{row.owner}>, remove all its forwarding rules "
+                "and revoke its token. Extra ports are included. Invites will not be refunded.\n"
+                "Only this allocation is affected. Confirm within 60 seconds."
+            )
+            await interaction.response.send_message(
+                embed=card, view=ConfirmDeletion(self, interaction, member, row), ephemeral=True
+            )
+
+        @server(
             "release",
             "Make a held group available after verifying the old tunnel is gone",
             admin_only=True,
@@ -683,7 +757,17 @@ class Bot(discord.Client):
         action = kind.name
         if kind is discord.InteractionType.application_command:
             name = (interaction.data or {}).get("name")
-            if name in ("req", "dashboard", "leases", "deploy", "renew", "addports", "staff", "release"):
+            if name in (
+                "req",
+                "dashboard",
+                "leases",
+                "deploy",
+                "renew",
+                "addports",
+                "staff",
+                "deleteip",
+                "release",
+            ):
                 action = "/" + name
         LOG.info("Received Discord interaction %s", action)
         await asyncio.sleep(1.5)

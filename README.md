@@ -144,9 +144,17 @@ The commands below work only on the configured IPv4 server. Members use `/req` a
 | `/addports member:@Sam verified_invites:5 pairs:1` | Administrator or authorized reviewer | Spend one invite per extra pair. |
 | `/renew member:@Sam verified_invites:9` | Administrator or authorized reviewer | Spend four new invites before expiry. |
 | `/leases` | Administrator or authorized reviewer | Check local assignments even during a gateway outage. Use `verify:true` to compare them with the live gateway, or `page` to see more records. |
+| `/deleteip member:@Sam` | Administrator | End one member's active allocation early after a private confirmation. |
 | `/release lease_id:… tunnel_closed:true` | Administrator | Return a held or unconfirmed group to the pool after verification. Cannot delete an active lease. |
 
 Reviewers cannot approve their own assignments or grant access to other people. Direct commands use the same pricing and verification rules as the staff buttons. Approval records go to the staff channel without install commands or API keys.
+
+## Remove a member's allocation early
+
+1. On the IPv4 server, run `/deleteip member:@Sam`. Check the member, lease ID, ports and expiry in the private prompt. Only the administrator who opened it can press **Delete IPv4 allocation** within 60 seconds. Choose **Cancel** or let it expire to leave the lease unchanged.
+2. On confirmation the bot rechecks admin access and matches the lease against the live node ID, name and full port set. A renewal, port change or ambiguous match cancels the operation. The gateway removes that node's forwarding rules, including extra ports, and revokes its token. The shared IPv4, main node and other leases remain in place. Spent invites stay on the member's record.
+3. The bot logs the removal in the staff channel and sends the member a DM. The private result reports delivery failures. If the gateway goes offline during deletion, check `/leases verify:true` and the dashboard when it returns. Confirm `/deleteip` again if you still want to finish the removal. If the same node is already gone after a recorded attempt, the bot finishes the lease locally without another delete request.
+4. The ports remain held until you verify the old tunnel has closed. Then use `/release lease_id:… tunnel_closed:true` with the lease ID from the result. The bot checks the gateway again before returning the ports to the pool.
 
 ## If a deployment times out
 

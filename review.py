@@ -1,12 +1,15 @@
 """Discord request controls. Bind an approval to a stored message, never to user-supplied text."""
 
 import logging
+import time
+from contextlib import suppress
 
 import discord
 from discord import app_commands
 
 from discord_access import status
 from gateway import Problem
+from leases import Lease
 
 LOG = logging.getLogger("zenx.review")
 BRAND = "ZenXCloud × VampireNodes"
@@ -82,6 +85,50 @@ async def send_error(interaction: discord.Interaction, cause: Exception):
         await interaction.edit_original_response(content=text)
     else:
         await interaction.response.send_message(text, ephemeral=True)
+
+
+class ConfirmDeletion(discord.ui.View):
+    """A private, one-use confirmation for a single lease snapshot."""
+
+    def __init__(self, bot, origin: discord.Interaction, member: discord.Member, row: Lease):
+        super().__init__(timeout=60)
+        self.bot = bot
+        self.origin = origin
+        self.admin_id = origin.user.id
+        self.member = member
+        self.row = row
+        self.deadline = time.monotonic() + 60
+
+    def claim(self, interaction: discord.Interaction):
+        self.bot.require_staff(interaction, admin_only=True)
+        if interaction.user.id != self.admin_id:
+            raise Problem("Only the administrator who opened this confirmation can use it.")
+        if self.is_finished() or time.monotonic() >= self.deadline:
+            raise Problem("This confirmation has ended. Check /leases before starting again.")
+        # Claim the prompt before the first await so a double click cannot run it twice.
+        self.stop()
+
+    @discord.ui.button(label="Delete IPv4 allocation", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.claim(interaction)
+        await interaction.response.edit_message(
+            content="Checking the allocation with the gateway…", embed=None, view=None
+        )
+        await self.bot.delete_ip(interaction, self.member, self.row)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.claim(interaction)
+        await interaction.response.edit_message(content="Deletion cancelled.", embed=None, view=None)
+
+    async def on_timeout(self):
+        with suppress(discord.HTTPException):
+            await self.origin.edit_original_response(
+                content="Confirmation expired. Nothing was deleted.", embed=None, view=None
+            )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
+        await report(interaction, error)
 
 
 class Verify(discord.ui.Modal):
