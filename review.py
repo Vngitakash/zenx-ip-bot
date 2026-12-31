@@ -5,6 +5,7 @@ import logging
 import discord
 from discord import app_commands
 
+from discord_access import status
 from gateway import Problem
 
 LOG = logging.getLogger("zenx.review")
@@ -40,6 +41,20 @@ def join_button() -> discord.ui.View:
 
 async def report(interaction: discord.Interaction, error: Exception):
     cause = getattr(error, "original", error)
+    if interaction.type is discord.InteractionType.modal_submit:
+        interaction.extras["review_started"] = True
+    if isinstance(cause, discord.HTTPException):
+        LOG.warning("Discord request failed (%s).", status(cause))
+        if cause.code in (10062, 40060):
+            # Expired or already acknowledged. A second initial reply cannot succeed.
+            return
+    try:
+        await send_error(interaction, cause)
+    except discord.HTTPException as exc:
+        LOG.warning("Discord could not deliver the error reply (%s).", status(exc))
+
+
+async def send_error(interaction: discord.Interaction, cause: Exception):
     if isinstance(cause, JoinRequired):
         instructions = (
             "Join Vampire Nodes, complete any membership screening, then send me `/req` again."
@@ -92,6 +107,7 @@ class Verify(discord.ui.Modal):
             )
 
     async def on_submit(self, interaction: discord.Interaction):
+        interaction.extras["review_started"] = True
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             verified = int(self.total.value)

@@ -440,9 +440,8 @@ class Bot(discord.Client):
 
         @server("leases", "Show members, IPv4s, port groups, lease IDs and expiry times")
         async def leases(interaction: discord.Interaction, page: app_commands.Range[int, 1, 12] = 1):
-            await interaction.response.send_message(
-                embed=show_leases(service.book.all(), page), ephemeral=True
-            )
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await interaction.edit_original_response(embed=show_leases(service.book.all(), page))
 
         @server(
             "release",
@@ -475,11 +474,56 @@ class Bot(discord.Client):
 
     async def setup_hook(self):
         self.add_view(Review(self))
+        if self.application and self.application.interactions_endpoint_url:
+            LOG.error(
+                "Discord is routing interactions to an HTTP endpoint. Clear Interactions Endpoint URL "
+                "in the Developer Portal for application %s so this bot receives commands.",
+                self.application_id,
+            )
         await register_commands(self.tree, self.guild, self.application_id)
         LOG.info("Registered server commands and DM requests.")
 
+    async def on_disconnect(self):
+        LOG.warning("Discord gateway disconnected. Waiting for reconnect.")
+
+    async def on_resumed(self):
+        LOG.info("Discord gateway session resumed.")
+
+    async def on_interaction(self, interaction: discord.Interaction):
+        # The library dispatches commands, buttons and modals separately. Observe
+        # delivery here without logging arguments, component IDs or form values.
+        kind = interaction.type
+        if kind not in (
+            discord.InteractionType.application_command,
+            discord.InteractionType.component,
+            discord.InteractionType.modal_submit,
+        ):
+            return
+        action = kind.name
+        if kind is discord.InteractionType.application_command:
+            name = (interaction.data or {}).get("name")
+            if name in ("req", "leases", "deploy", "renew", "addports", "staff", "release"):
+                action = "/" + name
+        LOG.info("Received Discord interaction %s", action)
+        await asyncio.sleep(1.5)
+        if interaction.response.is_done():
+            LOG.info("Discord acknowledged %s", action)
+            return
+        # A form may outlive its 5-minute handler or the container that opened
+        # it. discord.py silently drops these submissions. Never replay a purchase.
+        if kind is discord.InteractionType.modal_submit and not interaction.extras.get("review_started"):
+            try:
+                await interaction.response.send_message(
+                    "This approval form expired. Check /leases and reopen the request in the staff channel.",
+                    ephemeral=True,
+                )
+            except discord.HTTPException as exc:
+                LOG.warning("Expired form reply failed (%s).", status(exc))
+            return
+        LOG.warning("Discord response still pending for %s after 1.5 seconds.", action)
+
     async def on_ready(self):
-        LOG.info("Discord bot connected.")
+        LOG.info("Discord bot connected. Application ID %s.", self.application_id)
         if self.get_guild(self.required_guild_id) is None:
             LOG.error(
                 "Install the bot in Vampire Nodes too. IPv4 claims are blocked until membership is verifiable."

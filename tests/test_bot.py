@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
@@ -20,6 +20,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.service = Service(self.book, FakeGateway(), set())
         self.bot = Bot(self.service, 10, 20)
         self.interaction = SimpleNamespace(
+            type=discord.InteractionType.application_command,
+            extras={},
             user=SimpleNamespace(id=2, bot=False),
             permissions=discord.Permissions(administrator=True),
             guild_id=10,
@@ -43,6 +45,49 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     def command(self, name):
         return self.bot.tree.get_command(name, guild=self.bot.guild)
 
+    async def test_leases_defers_before_reading_database(self):
+        def read():
+            self.interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+            return []
+
+        with patch.object(self.book, "all", side_effect=read):
+            await self.command("leases").callback(self.interaction)
+        self.interaction.edit_original_response.assert_awaited_once()
+
+    async def test_timeout_diagnostics_hide_arguments(self):
+        self.interaction.data = {"name": "req", "options": [{"value": "private-message"}]}
+        self.interaction.response.is_done = MagicMock(return_value=True)
+        with (
+            patch("bot.asyncio.sleep", new_callable=AsyncMock),
+            self.assertLogs("zenx", "INFO") as lines,
+        ):
+            await self.bot.on_interaction(self.interaction)
+        self.assertIn("Discord acknowledged /req", str(lines.output))
+        self.assertNotIn("private-message", str(lines.output))
+        self.interaction.response.send_message.assert_not_awaited()
+
+    async def test_stale_modal_gets_private_reply_without_processing_purchase(self):
+        self.interaction.type = discord.InteractionType.modal_submit
+        self.interaction.response.is_done = MagicMock(return_value=False)
+        with patch("bot.asyncio.sleep", new_callable=AsyncMock):
+            await self.bot.on_interaction(self.interaction)
+            self.interaction.extras["review_started"] = True
+            with self.assertLogs("zenx", "WARNING"):
+                await self.bot.on_interaction(self.interaction)
+        self.interaction.response.send_message.assert_awaited_once()
+        self.assertTrue(self.interaction.response.send_message.await_args.kwargs["ephemeral"])
+        self.assertFalse(self.service.gateway.creates)
+
+    async def test_expired_interaction_is_not_retried(self):
+        failure = discord.NotFound(
+            SimpleNamespace(status=404, reason="Unknown"), {"code": 10062, "message": "private"}
+        )
+        with self.assertLogs("zenx.review", "WARNING") as lines:
+            await report(self.interaction, failure)
+        self.assertIn("10062", str(lines.output))
+        self.assertNotIn("private", str(lines.output))
+        self.interaction.response.send_message.assert_not_awaited()
+
     def assert_brand(self, card):
         self.assertEqual(card.author.name, "ZenXCloud × VampireNodes")
         self.assertEqual(card.author.url, "https://www.vampirenodes.com")
@@ -62,6 +107,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         bot.get_guild = {IPV4_GUILD_ID: main, VAMPIRE_GUILD_ID: other}.get
         bot.staff_channel = lambda: self.channel
         incoming = SimpleNamespace(
+            type=discord.InteractionType.application_command,
             guild_id=None,
             user=self.member,
             channel=MagicMock(spec=discord.DMChannel),
