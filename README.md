@@ -40,10 +40,10 @@ git clone https://github.com/Vngitakash/zenx-ip-bot.git
 cd zenx-ip-bot
 ```
 
-5. Create the private configuration and fill in the first three values. Both server IDs are already set.
+5. Create your private configuration and fill in `DISCORD_TOKEN`, `LOG_CHANNEL_ID` and `API_KEY`. Both server IDs and the gateway URL are already set. The copy command preserves an existing `.env`.
 
 ```sh
-cp .env.example .env
+cp -n .env.example .env
 chmod 600 .env
 nano .env
 ```
@@ -56,7 +56,7 @@ nano .env
 | `LOG_CHANNEL_ID` | Private staff text channel ID |
 | `API_KEY` | Provisioning key, without the word Bearer |
 | `API_BASE_URL` | Defaults to `https://zenx-ip.vampirenodes.in/`. The bot appends `/api`. |
-| `RESELLER_ID` | Leave blank for a reseller key. |
+| `RESELLER_ID` | Leave blank unless an admin API key needs to allocate from a specific reseller pool. |
 | `AUTO_FORWARD` | Defaults to `true`. Use `false` if you want to configure forwarding rules manually. |
 | `EXCLUDED_PORTS` | Optional list such as `22,80,443,20000-20019`. An excluded base port skips its entire group. |
 
