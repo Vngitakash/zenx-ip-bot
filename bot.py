@@ -524,7 +524,9 @@ async def run(check: bool, discord_only: bool = False):
         gateway = Gateway(session, base, key, reseller, auto == "true")
         if check:
             nodes = await gateway.nodes()
-            print(f"API connected. {len(nodes)} visible nodes. No changes made.")
+            print(
+                f"API connected. {len(nodes)} visible nodes via {gateway.node_source}. No changes made."
+            )
             return
         token = required("DISCORD_TOKEN")
         db = Book(Path("data/leases.sqlite3"), f"{guild_id}|{base}|{reseller}")

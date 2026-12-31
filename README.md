@@ -62,7 +62,7 @@ nano .env
 
 ### Start with Docker Compose
 
-Run these commands in the bot directory on a host with Docker and the Compose plugin. The read-only check calls `GET /api/nodes` without creating nodes or logging in to Discord.
+Run these commands in the bot directory on a host with Docker and the Compose plugin. The read-only API check accepts lists and objects keyed by node ID. It reads `GET /api/nodes` and can confirm the inventory using the dashboard's `GET /api/overview` if the first response has no recognizable collection. It prints the source and visible node count. An invalid record or conflicting ID blocks allocation.
 
 ```sh
 docker compose build

@@ -28,6 +28,10 @@ class Uncertain(GatewayError):
     """A write may already have reached the gateway."""
 
 
+class UnknownCollection(Uncertain):
+    """No identifiable node collection was returned."""
+
+
 def api_base(url: str) -> str:
     url = url.strip().rstrip("/")
     parts = urlsplit(url)
@@ -100,15 +104,37 @@ def ipv4(raw: Any) -> str:
         return ""
 
 
-def parse_nodes(raw: Any) -> list[Node]:
-    # GET /nodes may return an array directly or a nodes/data envelope.
-    if isinstance(raw, dict):
-        raw = raw.get("nodes", raw.get("data"))
-        if isinstance(raw, dict) and "nodes" in raw:
-            raw = raw["nodes"]
-    if not isinstance(raw, list):
-        raise Uncertain("Expected a node list from /api/nodes. Check the API URL and key.")
-    nodes = [Node.parse(item) for item in raw]
+def parse_nodes(raw: Any, *, overview: bool = False) -> list[Node]:
+    """Accept arrays and the dashboard's ID-keyed node maps. Never skip a malformed row."""
+    if isinstance(raw, dict) and "nodes" not in raw and "data" in raw:
+        raw = raw["data"]
+    named = isinstance(raw, dict) and "nodes" in raw
+    if named:
+        raw = raw["nodes"]
+    elif overview:
+        # An overview also contains rules, pools and other non-node collections.
+        raise UnknownCollection("Missing nodes field in /api/overview.")
+
+    if isinstance(raw, list):
+        nodes = [Node.parse(item) for item in raw]
+    elif isinstance(raw, dict):
+        if not named and not any(
+            isinstance(item, dict) and "assigned_ports" in item for item in raw.values()
+        ):
+            # A bare {} could be a missing result. Confirm empty inventories via /overview.
+            raise UnknownCollection("Unrecognized node object from /api/nodes.")
+        nodes = []
+        for key, item in raw.items():
+            if not isinstance(item, dict):
+                raise Uncertain("Invalid entry in the gateway's node map.")
+            if "id" not in item and named:
+                item = {**item, "id": key}
+            node = Node.parse(item)
+            if str(node.id) != str(key):
+                raise Uncertain("The gateway returned a node ID that disagrees with its map key.")
+            nodes.append(node)
+    else:
+        raise UnknownCollection(f"Unsupported node collection type ({type(raw).__name__}).")
     if len({str(node.id) for node in nodes}) != len(nodes):
         raise Uncertain("The gateway returned duplicate node IDs.")
     return nodes
@@ -128,6 +154,7 @@ class Gateway:
         self.headers = {"Authorization": "Bearer " + key, "Accept": "application/json"}
         self.reseller_id = reseller_id
         self.auto_forward = auto_forward
+        self.node_source = "/api/nodes"
 
     async def _request(self, method: str, path: str, payload: dict | None = None) -> Any:
         try:
@@ -185,7 +212,23 @@ class Gateway:
             ) from None
 
     async def nodes(self) -> list[Node]:
-        return parse_nodes(await self._request("GET", "/nodes"))
+        body = await self._request("GET", "/nodes")
+        try:
+            nodes = parse_nodes(body)
+        except UnknownCollection as first:
+            # Use the same read-only inventory as the gateway dashboard. Do not
+            # fall back on HTTP errors, conflicting IDs or malformed node records.
+            overview = await self._request("GET", "/overview")
+            try:
+                nodes = parse_nodes(overview, overview=True)
+            except UnknownCollection as second:
+                raise Uncertain(
+                    f"Cannot verify gateway ports. /api/nodes: {first} /api/overview: {second}"
+                ) from None
+            self.node_source = "/api/overview"
+        else:
+            self.node_source = "/api/nodes"
+        return nodes
 
     async def create(self, name: str, ports: str) -> tuple[Node, str, str]:
         payload = {"name": name, "assigned_ports": ports, "auto_forward": self.auto_forward}

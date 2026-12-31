@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 
 import aiohttp
 from aiohttp import web
@@ -13,6 +15,7 @@ from gateway import (
     parse_nodes,
     port_group,
 )
+from leases import Book, Service
 
 
 class GatewayTests(unittest.IsolatedAsyncioTestCase):
@@ -20,6 +23,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.status = 200
         self.body = {}
+        self.overview = {}
         app = web.Application()
         app.router.add_route("*", "/{path:.*}", self.respond)
         self.server = TestServer(app, host="127.0.0.1")
@@ -40,6 +44,8 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             raise web.HTTPFound("/redirect")
         if self.status == 204:
             return web.Response(status=self.status)
+        if request.path == "/api/overview":
+            return web.json_response(self.overview)
         return web.json_response(self.body, status=self.status)
 
     async def test_contract(self):
@@ -110,3 +116,77 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.body = {"node": {"id": "x", "assigned_ports": "22"}}
         with self.assertRaises(Uncertain):
             await self.api.create("test", port_group(11))
+
+    async def test_dashboard_node_map_and_envelopes(self):
+        first = {"id": "a", "name": "first", "assigned_ports": "11,111-113", "token": "private"}
+        second = {"id": "b", "name": "second", "assigned_ports": "25570"}
+        mapping = {"a": first, "b": second}
+        for body in (
+            mapping,
+            {"nodes": mapping},
+            {"data": mapping},
+            {"data": {"nodes": mapping}},
+            [first, second],
+            {"nodes": [first, second]},
+            {"data": [first, second]},
+        ):
+            with self.subTest(layout=type(body).__name__):
+                self.body = body
+                rows = await self.api.nodes()
+                self.assertEqual([node.id for node in rows], ["a", "b"])
+                self.assertEqual(rows[0].ports, {11, 111, 112, 113})
+                self.assertNotIn("private", repr(rows))
+                self.assertEqual(self.api.node_source, "/api/nodes")
+        self.assertTrue(all(req[1] == "/api/nodes" for req in self.requests))
+        self.assertEqual(parse_nodes({"nodes": {}}), [])
+        self.assertEqual(parse_nodes({"nodes": {"one": {"assigned_ports": "123"}}})[0].id, "one")
+
+    async def test_bare_empty_or_unknown_uses_read_only_dashboard_inventory(self):
+        self.overview = {
+            "nodes": {"x": {"id": "x", "name": "test", "assigned_ports": "11115"}},
+            "rules": [{"id": "not-a-node"}],
+            "resellers": {"other": {}},
+        }
+        for body in ({}, None, {"nodes": None}, {"unrecognized": "private"}):
+            self.body = body
+            self.requests.clear()
+            rows = await self.api.nodes()
+            self.assertEqual(rows[0].ports, {11115})
+            self.assertEqual(self.api.node_source, "/api/overview")
+            self.assertEqual(
+                [(r[0], r[1]) for r in self.requests], [("GET", "/api/nodes"), ("GET", "/api/overview")]
+            )
+        self.overview = {"nodes": {}, "rules": {}}
+        self.assertEqual(await self.api.nodes(), [])
+
+    async def test_invalid_rows_never_result_in_free_ports(self):
+        self.overview = {"nodes": {}}
+        for bad in (
+            {"nodes": {"a": {"id": "b", "assigned_ports": "11"}}},
+            {"nodes": {"a": {"id": "a", "assigned_ports": "11"}, "b": "private"}},
+            {"nodes": {"a": {"id": "a", "assigned_ports": "70000"}}},
+            {"nodes": [{"id": "a", "assigned_ports": "11"}, {"id": "a", "assigned_ports": "12"}]},
+        ):
+            self.body = bad
+            with self.assertRaises(Uncertain) as caught:
+                await self.api.nodes()
+            self.assertNotIn("private", str(caught.exception))
+        self.assertTrue(all(r[1] == "/api/nodes" for r in self.requests))
+
+    async def test_unreadable_inventory_blocks_deployment_and_spending(self):
+        self.body = {"unrecognized": "sensitive"}
+        self.overview = {"rules": [], "token": "sensitive"}
+        with tempfile.TemporaryDirectory() as temp:
+            book = Book(Path(temp) / "leases.sqlite3", "test")
+            try:
+                service = Service(book, self.api, set())
+                with self.assertRaises(Uncertain) as error:
+                    await service.deploy(1, 2, 4)
+                self.assertNotIn("sensitive", str(error.exception))
+                self.assertEqual(book.spent(1), 0)
+                self.assertEqual(book.all(), [])
+                self.assertTrue(all(r[0] == "GET" for r in self.requests))
+                self.overview = {"nodes": {"a": {"id": "a", "assigned_ports": "11115"}}}
+                self.assertEqual(service.available(await self.api.nodes())[0], 12)
+            finally:
+                book.close()
