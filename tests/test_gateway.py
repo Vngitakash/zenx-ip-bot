@@ -100,6 +100,82 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("sensitive-error-text", str(caught.exception))
         self.assertEqual(len(self.requests), 4)
 
+    async def test_private_login_reads_only_requested_nodes_and_excludes_api_key(self):
+        self.overview = {
+            "token": "gateway-top-level",
+            "nodes": {
+                "main": {"id": "main", "name": "main", "assigned_ports": "25570", "token": "main-only"},
+                "v1": {
+                    "id": "v1",
+                    "assigned_ports": port_group(11),
+                    "name": "a",
+                    "token": "login-only-v1",
+                },
+                "v2": {"id": "v2", "assigned_ports": port_group(12), "name": "b", "token": "test-only"},
+                "v3": {"id": "v3", "assigned_ports": port_group(13), "name": "c", "token": "main-only"},
+            },
+        }
+        self.body = self.overview
+        nodes = await self.api.login_nodes({"v1", "v2", "v3"})
+        self.assertEqual({n.id: n.token for n in nodes}, {"v1": "login-only-v1", "v2": "", "v3": ""})
+        self.assertNotIn("login-only-v1", repr(nodes))
+        self.assertTrue(all(not n.token for n in await self.api.nodes()))
+        self.assertTrue(all(r[0] == "GET" for r in self.requests))
+
+    async def test_token_fallback_requires_matching_node(self):
+        visible = {"id": "a", "name": "assigned", "assigned_ports": "11"}
+        self.overview = {"nodes": [{**visible, "token": "********"}]}
+        self.body = {"nodes": [{**visible, "token": "private-a", "name": "changed"}]}
+        self.assertFalse((await self.api.login_nodes({"a"}))[0].token)
+        self.body = {"nodes": [{**visible, "token": "private-a"}]}
+        self.assertEqual((await self.api.login_nodes({"a"}))[0].token, "private-a")
+
+    async def test_login_with_nodes_only_and_masked_tokens(self):
+        visible = {"id": "a", "name": "assigned", "assigned_ports": "11"}
+        self.responses = [web.Response(status=404)]
+        self.body = {
+            "nodes": [{**visible, "token": "xxxxxxxxxxxx", "install_command": "agent --token private-a"}]
+        }
+        self.assertEqual((await self.api.login_nodes({"a"}))[0].token, "private-a")
+        self.assertEqual([r[1] for r in self.requests], ["/api/overview", "/api/nodes"])
+        self.overview = {"nodes": []}
+        self.body = {"nodes": [{**visible, "token": "xxxxxxxxxxxx"}]}
+        self.assertFalse((await self.api.login_nodes({"a"}))[0].token)
+
+    async def test_second_inventory_cannot_supply_main_node_credential(self):
+        visible = {"id": "a", "name": "assigned", "assigned_ports": "11"}
+        self.overview = {"nodes": [visible]}
+        self.body = {
+            "nodes": [
+                {**visible, "token": "shared-token"},
+                {"id": "main", "name": "main", "assigned_ports": "25570", "token": "shared-token"},
+            ]
+        }
+        nodes = await self.api.login_nodes({"a"})
+        self.assertEqual([(n.id, n.token) for n in nodes], [("a", "")])
+
+    async def test_deploy_login_uses_node_or_its_install_token(self):
+        base = {"id": "vps", "name": "requested", "assigned_ports": port_group(11)}
+        for command in ("agent node --token 'my-private-token'", "agent node --token=my-private-token"):
+            self.body = {"node": base, "install_command": command, "token": "other-token"}
+            node, _, result = await self.api.create("requested", port_group(11))
+            self.assertEqual(node.token, "my-private-token")
+            self.assertEqual(result, command)
+        self.body = {"node": {**base, "token": "actual-node-token"}}
+        node, _, _ = await self.api.create("requested", port_group(11))
+        self.assertEqual(node.token, "actual-node-token")
+        self.body["install_command"] = "agent node --token wrong-token"
+        node, _, result = await self.api.create("requested", port_group(11))
+        self.assertFalse(node.token)
+        self.assertFalse(result)
+        self.body = {
+            "node": {**base, "token": "test-only"},
+            "install_command": "agent node --token test-only",
+        }
+        node, _, result = await self.api.create("requested", port_group(11))
+        self.assertFalse(node.token)
+        self.assertFalse(result)
+
     async def test_transient_reads_retry_once_and_keep_existing_allocations(self):
         self.responses = [
             web.Response(status=502, text="private"),

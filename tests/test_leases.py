@@ -35,11 +35,20 @@ class FakeGateway:
         error, self.next_error = self.next_error, None
         if isinstance(error, Exception):
             raise error
-        node = Node(str(len(self.creates)), name, port_set(ports), "203.0.113.3")
+        node = Node(
+            str(len(self.creates)),
+            name,
+            port_set(ports),
+            "203.0.113.3",
+            f"test-login-{len(self.creates)}",
+        )
         self.live[node.id] = node
         if error == "lost":
             raise Uncertain("Lost response")
         return node, node.ip, "sensitive-install-placeholder"
+
+    async def login_nodes(self, ids):
+        return [n for n in self.live.values() if str(n.id) in ids]
 
     async def assign(self, node_id, ports):
         self.live[node_id] = replace(self.live[node_id], ports=port_set(ports))
@@ -159,9 +168,9 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_uncertain_create_recovered_once(self):
         self.api.next_error = "lost"
-        row, command = await self.service.deploy(1, 2, 4)
+        row, setup = await self.service.deploy(1, 2, 4)
         self.assertEqual(row.state, "active")
-        self.assertFalse(command)
+        self.assertFalse(setup.command)
         self.assertEqual(len(self.api.creates), 1)
         self.now += PERIOD
         await self.service.sweep()

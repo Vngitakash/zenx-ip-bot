@@ -1,5 +1,7 @@
+import asyncio
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -172,9 +174,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["view"].children[0].url, "https://discord.gg/tKa9beGMFs")
 
     async def test_guild_and_admin_checks(self):
-        (dm,) = self.bot.tree.get_commands()
-        self.assertEqual(dm.name, "req")
-        self.assertEqual(dm.to_dict(self.bot.tree)["contexts"], [1])
+        dms = self.bot.tree.get_commands()
+        self.assertEqual({dm.name for dm in dms}, {"dashboard", "req"})
+        for dm in dms:
+            self.assertEqual(dm.to_dict(self.bot.tree)["contexts"], [1])
         commands = self.bot.tree.get_commands(guild=self.bot.guild)
         self.assertEqual(
             {c.name for c in commands}, {"staff", "deploy", "leases", "renew", "release", "addports"}
@@ -223,6 +226,13 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         summary = self.interaction.edit_original_response.await_args.kwargs["embed"]
         self.assert_brand(summary)
         self.assert_brand(self.message.edit.await_args.kwargs["embed"])
+        private = str(self.message.edit.await_args.kwargs["embed"].to_dict())
+        self.assertIn("test-login-1", private)
+        self.assertIn("https://zenx-ip.vampirenodes.in/", private)
+        self.assertIn("Node / Reseller", private)
+        self.assertNotIn("test-login-1", str(summary.to_dict()))
+        self.assertNotIn("test-login-1", str(self.log.edit.await_args))
+        self.assertEqual(self.book.delivery(self.book.all()[0].ref), "delivered")
         self.assert_brand(show_leases(self.book.all(), 1))
         self.assertNotIn("sensitive-install-placeholder", str(summary.to_dict()))
         self.assertNotIn("sensitive-install-placeholder", str(self.log.edit.await_args))
@@ -230,6 +240,106 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Problem):
             await self.bot.approve(self.interaction, "renew", 1, 8, message_id=42)
         self.assertEqual(self.book.spent(1), 4)
+
+    async def test_existing_dashboard_dms_match_three_owners_once_across_restarts(self):
+        members = {i: SimpleNamespace(id=i, send=AsyncMock()) for i in (11, 12, 13)}
+        self.bot.member = AsyncMock(side_effect=members.__getitem__)
+        api = self.service.gateway
+        api.live["main"] = Node("main", "gateway-main", {25570}, token="never-send-main")
+        for owner in members:
+            await self.service.deploy(owner, 2, 4)
+        before = self.book.all()
+        # Simulate opening a database from before this feature existed.
+        self.book.db.execute("DROP TABLE dashboard_delivery")
+        self.book.close()
+        self.book = Book(Path(self.tempdir.name) / "data.db", "bot")
+        self.service.book = self.book
+        with self.assertLogs("zenx", "INFO") as logs:
+            await asyncio.gather(
+                self.bot.deliver_existing_dashboards(), self.bot.deliver_existing_dashboards()
+            )
+        self.assertIn("3 with token", str(logs.output))
+        self.assertNotIn("test-login-", str(logs.output))
+        self.assertEqual(self.book.all(), before)
+        self.assertEqual(len(api.creates), 3)
+        self.assertFalse(api.deleted)
+        for row in before:
+            target = members[row.owner]
+            target.send.assert_awaited_once()
+            text = str(target.send.await_args.kwargs["embed"].to_dict())
+            self.assertIn("https://zenx-ip.vampirenodes.in/", text)
+            self.assertIn("Node / Reseller", text)
+            self.assertIn(f"test-login-{row.node_id}", text)
+            self.assertEqual(text.count("test-login-"), 1)
+            self.assertNotIn("never-send-main", text)
+            self.assertEqual(self.book.delivery(row.ref), "delivered")
+            self.assertEqual(self.book.spent(row.owner), 4)
+        self.book.close()
+        self.assertNotIn(b"test-login-", (Path(self.tempdir.name) / "data.db").read_bytes())
+        self.book = Book(Path(self.tempdir.name) / "data.db", "bot")
+        self.service.book = self.book
+        await self.bot.deliver_existing_dashboards()
+        for member in members.values():
+            member.send.assert_awaited_once()
+
+    async def test_dashboard_never_sends_expired_changed_or_missing_nodes(self):
+        row, _ = await self.service.deploy(1, 2, 4)
+        api = self.service.gateway
+        node = api.live[row.node_id]
+        with self.assertLogs("zenx", "WARNING"):
+            for altered in (
+                replace(node, name="different"),
+                replace(node, ports={123}),
+                replace(node, id="other"),
+            ):
+                api.live[row.node_id] = altered
+                await self.bot.deliver_existing_dashboards()
+            api.live.clear()
+            await self.bot.deliver_existing_dashboards()
+            api.live[row.node_id] = node
+            self.bot.member.side_effect = Problem("not in server")
+            await self.bot.deliver_existing_dashboards()
+        self.bot.member.side_effect = None
+        self.book.save(replace(row, expires=1))
+        await self.bot.deliver_existing_dashboards()
+        self.member.send.assert_not_awaited()
+
+    async def test_dashboard_dm_self_service_after_blocked_dm(self):
+        row, _ = await self.service.deploy(1, 2, 4)
+        self.member.send.side_effect = discord.Forbidden(
+            SimpleNamespace(status=403, reason="closed"), "forbidden"
+        )
+        with self.assertLogs("zenx", "WARNING"):
+            await self.bot.deliver_existing_dashboards()
+        self.assertEqual(self.book.delivery(row.ref), "failed")
+        self.interaction.user = self.member
+        with self.assertRaises(Problem):
+            await self.bot.dashboard_request(self.interaction)
+        self.interaction.guild_id = None
+        self.interaction.channel = MagicMock(spec=discord.DMChannel)
+        self.interaction.user = SimpleNamespace(id=999)
+        with self.assertRaises(Problem):
+            await self.bot.dashboard_request(self.interaction)
+        self.interaction.edit_original_response.assert_not_called()
+        self.interaction.user = self.member
+        await self.bot.dashboard_request(self.interaction)
+        self.assertIn(
+            "test-login-1",
+            str(self.interaction.edit_original_response.await_args.kwargs["embed"].to_dict()),
+        )
+        self.assertEqual(self.book.delivery(row.ref), "delivered")
+        self.assertEqual(self.book.get(row.ref), row)
+
+    async def test_redacted_tokens_get_instructions_without_gateway_credentials(self):
+        row, setup = await self.service.deploy(1, 2, 4)
+        self.assertNotIn(setup.token, repr(setup))
+        api = self.service.gateway
+        api.live[row.node_id] = replace(api.live[row.node_id], token="")
+        await self.bot.deliver_existing_dashboards()
+        text = str(self.member.send.await_args.kwargs["embed"].to_dict())
+        self.assertIn("--token", text)
+        self.assertNotIn(setup.token, text)
+        self.assertEqual(self.book.delivery(row.ref), "instructions")
 
     async def test_request_only_accepts_a_dm_from_a_member(self):
         with self.assertRaises(Problem):

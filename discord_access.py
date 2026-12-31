@@ -49,7 +49,7 @@ async def register_commands(tree: app_commands.CommandTree, guild: discord.Objec
         await tree.sync()
     except discord.HTTPException as exc:
         raise Problem(
-            f"IPv4 server commands registered, but global /req registration failed ({status(exc)}). "
+            f"IPv4 server commands registered, but global /req and /dashboard registration failed ({status(exc)}). "
             f"Check Discord application {app_id} and its installation settings."
         ) from None
 

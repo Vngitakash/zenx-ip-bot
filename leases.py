@@ -5,7 +5,7 @@ import logging
 import secrets
 import sqlite3
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from gateway import (
@@ -40,6 +40,12 @@ def ranges(ports: set[int]) -> str:
             i += 1
         result.append(str(start) if start == end else f"{start}-{end}")
     return ",".join(result)
+
+
+@dataclass(frozen=True)
+class PrivateSetup:
+    command: str = field(default="", repr=False)
+    token: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -102,6 +108,9 @@ class Book:
             db.execute("""CREATE TABLE IF NOT EXISTS requests (
                 member INTEGER PRIMARY KEY, message INTEGER UNIQUE, created INTEGER NOT NULL
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS dashboard_delivery (
+                ref TEXT PRIMARY KEY, state TEXT NOT NULL
+            )""")
             db.commit()
         except BaseException:
             db.close()
@@ -149,6 +158,7 @@ class Book:
                     DO UPDATE SET amount=amount+excluded.amount""",
                     (row.owner, row.paid),
                 )
+            self.db.execute("DELETE FROM dashboard_delivery WHERE ref=?", (ref,))
             self.db.execute("DELETE FROM leases WHERE ref=?", (ref,))
             self.db.commit()
         except BaseException:
@@ -158,6 +168,15 @@ class Book:
     def spent(self, member: int) -> int:
         saved = self.db.execute("SELECT amount FROM spent WHERE member=?", (member,)).fetchone()
         return (saved[0] if saved else 0) + sum(r.paid for r in self.all() if r.owner == member)
+
+    def delivery(self, ref: str) -> str:
+        row = self.db.execute("SELECT state FROM dashboard_delivery WHERE ref=?", (ref,)).fetchone()
+        return row[0] if row else ""
+
+    def mark_delivery(self, ref: str, state: str):
+        if state not in {"sending", "delivered", "instructions", "failed"}:
+            raise ValueError("Invalid delivery state.")
+        self.db.execute("INSERT OR REPLACE INTO dashboard_delivery VALUES (?,?)", (ref, state))
 
     def set_staff(self, member: int, allow: bool) -> None:
         query = "INSERT OR IGNORE INTO staff VALUES (?)" if allow else "DELETE FROM staff WHERE member=?"
@@ -235,7 +254,7 @@ class Service:
         node = found[0]
         return self.book.save(replace(row, node_id=node.id, ip=node.ip, state="active"))
 
-    async def deploy(self, owner: int, admin: int, verified: int) -> tuple[Lease, str]:
+    async def deploy(self, owner: int, admin: int, verified: int) -> tuple[Lease, PrivateSetup]:
         async with self.lock:
             for previous in self.book.all():
                 if previous.owner == owner and previous.state == "active":
@@ -269,13 +288,13 @@ class Service:
                     except GatewayError as check_error:
                         log.warning("Could not verify lease %s. %s", row.ref, check_error)
                     if row.state == "active":
-                        return row, ""
+                        return row, PrivateSetup()
                     raise Problem(
                         f"Creation of {row.name} is unconfirmed. Check the dashboard and "
                         "/leases. The bot will recheck without creating a duplicate."
                     ) from None
                 row = self.book.save(replace(row, node_id=node.id, state="active", ip=ip))
-                return row, command
+                return row, PrivateSetup(command, node.token)
             raise Problem(
                 "No complete port group is available. Check /leases, the gateway and EXCLUDED_PORTS."
             )

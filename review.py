@@ -67,7 +67,11 @@ async def send_error(interaction: discord.Interaction, cause: Exception):
         else:
             await interaction.response.send_message(embed=card, view=join_button(), ephemeral=True)
         return
-    if isinstance(cause, app_commands.CheckFailure):
+    if isinstance(cause, app_commands.CommandOnCooldown):
+        text = (
+            f"Please wait {int(cause.retry_after) + 1} seconds before requesting your dashboard again."
+        )
+    elif isinstance(cause, app_commands.CheckFailure):
         text = "You don't have permission to do that on this server."
     elif isinstance(cause, Problem):
         text = str(cause)

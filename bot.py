@@ -17,8 +17,8 @@ from discord import app_commands
 from dotenv import load_dotenv
 
 from discord_access import check_discord, register_commands, status
-from gateway import Gateway, Node, Problem, api_base, port_set
-from leases import BASE_COST, SLOTS, Book, Lease, Service
+from gateway import Gateway, GatewayError, Node, Problem, api_base, port_set
+from leases import BASE_COST, SLOTS, Book, Lease, PrivateSetup, Service
 from review import (
     ACTIONS,
     BRAND,
@@ -58,7 +58,33 @@ def lease_embed(lease: Lease, title: str) -> discord.Embed:
     return branded(card)
 
 
-def private_setup(row: Lease, command: str) -> tuple[discord.Embed, list[discord.File]]:
+def add_dashboard(card: discord.Embed, token: str):
+    # Only use on an owner's private card. Never put credentials into a link.
+    card.add_field(
+        name="Dashboard",
+        value=f"[Open ZenX IP dashboard]({DEFAULT_URL})\n"
+        "Choose **Node / Reseller** and paste your node token.",
+        inline=False,
+    )
+    card.add_field(
+        name="Login · Node token",
+        value=f"```\n{token}\n```"
+        if token
+        else "Use the value after `--token` in your original private install command. "
+        "If you no longer have it, contact staff.",
+        inline=False,
+    )
+    card.set_footer(text="Keep your node token and install command private.")
+
+
+def dashboard_card(row: Lease, token: str) -> discord.Embed:
+    card = lease_embed(row, "Your IPv4 dashboard")
+    card.description = "Your existing IP, ports and expiry are unchanged. No reinstall is needed."
+    add_dashboard(card, token)
+    return card
+
+
+def private_setup(row: Lease, command: str, token: str = "") -> tuple[discord.Embed, list[discord.File]]:
     card = lease_embed(row, "Your VPS connection")
     files = []
     if not command.strip():
@@ -70,8 +96,7 @@ def private_setup(row: Lease, command: str) -> tuple[discord.Embed, list[discord
     else:
         files.append(discord.File(io.BytesIO(command.encode()), filename="private-install.txt"))
         card.description = "Run the command from the attached file on the target Linux VPS."
-    if command:
-        card.set_footer(text="Keep the install command private. It contains the VPS token.")
+    add_dashboard(card, token)
     return card, files
 
 
@@ -165,6 +190,7 @@ class Bot(discord.Client):
         self.log_id = log_id
         self.service = service
         self.review_lock = asyncio.Lock()
+        self.dashboard_lock = asyncio.Lock()
         self.register()
 
     def require_staff(self, interaction: discord.Interaction, admin_only: bool = False):
@@ -217,6 +243,79 @@ class Bot(discord.Client):
         member = await self.fetch_membership(self.guild.id, "the IPv4 server", member_id)
         await self.fetch_membership(self.required_guild_id, "Vampire Nodes", member_id)
         return member
+
+    def verified_token(self, row: Lease, nodes: list[Node]) -> str:
+        current = self.service.current(row.owner)
+        if row.node_id is None or current != row:
+            raise Problem("Your lease changed. Please try /dashboard again.")
+        matches = [node for node in nodes if row.matches(node)]
+        if len(matches) != 1:
+            raise Problem("Staff must verify this lease in the gateway before sending login details.")
+        return matches[0].token
+
+    async def dashboard_request(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if interaction.guild_id is not None or not isinstance(interaction.channel, discord.DMChannel):
+            raise Problem("Use /dashboard in a direct message to the bot.")
+        owner = interaction.user.id
+        async with self.dashboard_lock:
+            row = self.service.current(owner)
+            await self.member(owner)
+            nodes = await self.service.gateway.login_nodes({str(row.node_id)})
+            token = self.verified_token(row, nodes)
+            await interaction.edit_original_response(embed=dashboard_card(row, token))
+            self.service.book.mark_delivery(row.ref, "delivered" if token else "instructions")
+
+    async def deliver_existing_dashboards(self):
+        book = self.service.book
+        async with self.dashboard_lock:
+            # Wait for any in-progress deployment to finish sending its initial setup.
+            async with self.review_lock:
+                rows = [
+                    r
+                    for r in book.all()
+                    if r.state == "active"
+                    and r.node_id is not None
+                    and not r.updating
+                    and r.expires > self.service.clock()
+                    and book.delivery(r.ref) in ("", "failed")
+                ]
+            if not rows:
+                return
+            nodes = await self.service.gateway.login_nodes({str(r.node_id) for r in rows})
+            sent = instructions = skipped = 0
+            for row in rows:
+                try:
+                    member = await self.member(row.owner)
+                    if member.id != row.owner:
+                        raise Problem("Member mismatch.")
+                    token = self.verified_token(row, nodes)
+                    # Record the attempt before sending. An interrupted delivery can
+                    # be recovered with /dashboard without a duplicate automatic DM.
+                    book.mark_delivery(row.ref, "sending")
+                    await member.send(embed=dashboard_card(row, token))
+                except Problem:
+                    skipped += 1
+                    LOG.warning(
+                        "Dashboard skipped for lease %s. Check membership and /leases verify:true.",
+                        row.ref,
+                    )
+                except discord.HTTPException as exc:
+                    skipped += 1
+                    book.mark_delivery(row.ref, "failed")
+                    LOG.warning("Dashboard DM failed for lease %s (%s).", row.ref, status(exc))
+                else:
+                    book.mark_delivery(row.ref, "delivered" if token else "instructions")
+                    if token:
+                        sent += 1
+                    else:
+                        instructions += 1
+            LOG.info(
+                "Dashboard delivery complete. %d with token, %d with instructions only, %d skipped.",
+                sent,
+                instructions,
+                skipped,
+            )
 
     async def publish_request(self, interaction: discord.Interaction, message: str):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -319,6 +418,8 @@ class Bot(discord.Client):
             if owner == staff and not interaction.permissions.administrator:
                 raise Problem("Ask another agent or an administrator to verify your own invites.")
             target = await self.member(owner)
+            if target.id != owner:
+                raise Problem("Could not verify the recipient.")
             cost = pairs if action == "addports" else BASE_COST
             if not 1 <= cost <= 2500:
                 raise Problem("Choose between 1 and 2500 port pairs.")
@@ -335,10 +436,10 @@ class Bot(discord.Client):
                     )
                 except discord.HTTPException:
                     raise Problem("The member can't receive DMs. No allocation was requested.") from None
-            command = ""
+            setup = PrivateSetup()
             try:
                 if action == "deploy":
-                    row, command = await self.service.deploy(owner, staff, verified)
+                    row, setup = await self.service.deploy(owner, staff, verified)
                 elif action == "addports":
                     row = await self.service.addports(owner, verified, pairs)
                 elif action == "renew":
@@ -373,18 +474,28 @@ class Bot(discord.Client):
             )
             files = []
             if action == "deploy":
-                private, files = private_setup(row, command)
-                if pending is None:
-                    await interaction.edit_original_response(embed=private, attachments=files)
-                    return
+                token = setup.token
+                if not token:
+                    with suppress(Problem):
+                        nodes = await self.service.gateway.login_nodes({str(row.node_id)})
+                        token = self.verified_token(row, nodes)
+                private, files = private_setup(row, setup.command, token)
+                book.mark_delivery(row.ref, "sending")
                 try:
-                    await pending.edit(content=None, embed=private, attachments=files)
+                    if pending is None:
+                        await interaction.edit_original_response(embed=private, attachments=files)
+                    else:
+                        await pending.edit(content=None, embed=private, attachments=files)
                 except discord.HTTPException:
+                    book.mark_delivery(row.ref, "failed")
                     card.description += "\nDM failed. The node exists. Use **Connect** in the dashboard."
                 else:
+                    book.mark_delivery(row.ref, "delivered" if token else "instructions")
+                    if pending is None:
+                        return
                     card.description += (
                         "\nSetup sent privately."
-                        if command
+                        if setup.command
                         else "\nUse **Connect** in the dashboard to supply the private command."
                     )
             elif owner != staff:
@@ -413,6 +524,15 @@ class Bot(discord.Client):
                 return tree.command(name=name, description=description, guild=self.guild)(callback)
 
             return register
+
+        @tree.command(
+            name="dashboard", description="Privately retrieve your active IPv4 dashboard login"
+        )
+        @app_commands.allowed_contexts(guilds=False, dms=True, private_channels=False)
+        @app_commands.allowed_installs(guilds=True, users=False)
+        @app_commands.checks.cooldown(1, 30)
+        async def dashboard(interaction: discord.Interaction):
+            await self.dashboard_request(interaction)
 
         @tree.command(name="req", description="Ask server staff for IPv4, extra ports or renewal")
         @app_commands.allowed_contexts(guilds=False, dms=True, private_channels=False)
@@ -563,7 +683,7 @@ class Bot(discord.Client):
         action = kind.name
         if kind is discord.InteractionType.application_command:
             name = (interaction.data or {}).get("name")
-            if name in ("req", "leases", "deploy", "renew", "addports", "staff", "release"):
+            if name in ("req", "dashboard", "leases", "deploy", "renew", "addports", "staff", "release"):
                 action = "/" + name
         LOG.info("Received Discord interaction %s", action)
         await asyncio.sleep(1.5)
@@ -593,6 +713,10 @@ class Bot(discord.Client):
             self.staff_channel()
         except Problem as exc:
             LOG.error("%s", exc)
+        try:
+            await self.deliver_existing_dashboards()
+        except GatewayError as exc:
+            LOG.warning("Dashboard delivery unavailable. %s Members can use /dashboard later.", exc)
 
 
 async def expire(service: Service):

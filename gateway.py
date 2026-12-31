@@ -2,7 +2,10 @@
 
 import asyncio
 import logging
-from dataclasses import dataclass
+import re
+import shlex
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
 from ipaddress import IPv4Address
 from typing import Any
 from urllib.parse import urlsplit
@@ -84,15 +87,47 @@ def port_set(spec: str) -> set[int]:
     return result
 
 
+def node_token(value: Any, forbidden: str) -> str:
+    """Accept a single printable node credential, never the gateway's own key."""
+    if not isinstance(value, str):
+        return ""
+    token = value.strip()
+    if (
+        not re.fullmatch(r"[a-zA-Z0-9_.~+/=-]{1,960}", token)
+        or token == forbidden
+        or "..." in token
+        or re.fullmatch(r"[xX]+", token)
+        or token.lower() in ("redacted", "undefined", "null", "hidden", "masked", "none")
+    ):
+        return ""
+    return token
+
+
+def install_token(command: str, forbidden: str) -> str:
+    # Only parse the node agent's --token argument. Never run the command.
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return ""
+    values = []
+    for i, word in enumerate(args):
+        if word == "--token" and i + 1 < len(args):
+            values.append(args[i + 1])
+        elif word.startswith("--token="):
+            values.append(word.partition("=")[2])
+    return node_token(values[0], forbidden) if len(values) == 1 else ""
+
+
 @dataclass(frozen=True)
 class Node:
     id: str | int
     name: str
     ports: set[int]
     ip: str = ""
+    token: str = field(default="", repr=False, compare=False)
 
     @classmethod
-    def parse(cls, raw: Any) -> "Node":
+    def parse(cls, raw: Any, *, exclude_key: str | None = None) -> "Node":
         try:
             if not isinstance(raw, dict):
                 raise TypeError
@@ -102,7 +137,14 @@ class Node:
             name = raw.get("name", "")
             if not isinstance(name, str):
                 raise TypeError
-            return cls(node_id, name, port_set(raw["assigned_ports"]), ipv4(raw.get("public_ip")))
+            token = ""
+            if exclude_key is not None:
+                token = node_token(raw.get("token"), exclude_key) or node_token(
+                    raw.get("node_token"), exclude_key
+                )
+                if not token and isinstance(raw.get("install_command"), str):
+                    token = install_token(raw["install_command"], exclude_key)
+            return cls(node_id, name, port_set(raw["assigned_ports"]), ipv4(raw.get("public_ip")), token)
         except (KeyError, TypeError, ValueError):
             raise Uncertain("Unexpected node format. Check the gateway's /api/nodes response.") from None
 
@@ -114,7 +156,7 @@ def ipv4(raw: Any) -> str:
         return ""
 
 
-def parse_nodes(raw: Any, *, overview: bool = False) -> list[Node]:
+def parse_nodes(raw: Any, *, overview: bool = False, exclude_key: str | None = None) -> list[Node]:
     """Accept arrays and the dashboard's ID-keyed node maps. Never skip a malformed row."""
     if isinstance(raw, dict) and "nodes" not in raw and "data" in raw:
         raw = raw["data"]
@@ -126,7 +168,7 @@ def parse_nodes(raw: Any, *, overview: bool = False) -> list[Node]:
         raise UnknownCollection("Missing nodes field in /api/overview.")
 
     if isinstance(raw, list):
-        nodes = [Node.parse(item) for item in raw]
+        nodes = [Node.parse(item, exclude_key=exclude_key) for item in raw]
     elif isinstance(raw, dict):
         if not named and not any(
             isinstance(item, dict) and "assigned_ports" in item for item in raw.values()
@@ -139,7 +181,7 @@ def parse_nodes(raw: Any, *, overview: bool = False) -> list[Node]:
                 raise Uncertain("Invalid entry in the gateway's node map.")
             if "id" not in item and named:
                 item = {**item, "id": key}
-            node = Node.parse(item)
+            node = Node.parse(item, exclude_key=exclude_key)
             if str(node.id) != str(key):
                 raise Uncertain("The gateway returned a node ID that disagrees with its map key.")
             nodes.append(node)
@@ -199,6 +241,8 @@ class Gateway:
                     raise Rejected(
                         f"{operation} returned HTTP 403. Check gateway access and key permissions."
                     )
+                if status == 404 and path == "/overview":
+                    raise Rejected(f"{operation} is unavailable (HTTP 404).")
                 if status == 429:
                     raise Uncertain(
                         f"{operation} was rate limited (HTTP 429). Wait before checking again."
@@ -308,6 +352,49 @@ class Gateway:
             self.node_source = "/api/nodes"
         return nodes
 
+    async def login_nodes(self, ids: set[str]) -> list[Node]:
+        """Read node credentials only for private delivery, never for routine inventory."""
+        key = self.headers["Authorization"].removeprefix("Bearer ")
+        extra = []
+        try:
+            raw = await self._request("GET", "/overview")
+            nodes = parse_nodes(raw, overview=True, exclude_key=key)
+        except (Rejected, UnknownCollection):
+            # Some keys expose nodes without granting access to the full dashboard.
+            nodes = parse_nodes(await self._request("GET", "/nodes"), exclude_key=key)
+        else:
+            if ids - {str(n.id) for n in nodes if n.token}:
+                try:
+                    extra = parse_nodes(await self._request("GET", "/nodes"), exclude_key=key)
+                except GatewayError:
+                    extra = []
+
+        # Reject a credential shared with any other node, including the main node.
+        owners = defaultdict(set)
+        for node in nodes + extra:
+            if node.token:
+                owners[node.token].add(str(node.id))
+        selected = {str(n.id): n for n in nodes if str(n.id) in ids}
+        for other in extra:
+            node_id = str(other.id)
+            if node_id not in ids:
+                continue
+            node = selected.get(node_id)
+            if node is None:
+                selected[node_id] = other
+            elif (
+                node.name != other.name
+                or node.ports != other.ports
+                or (node.token and other.token and node.token != other.token)
+            ):
+                selected[node_id] = replace(node, token="")
+            elif not node.token:
+                selected[node_id] = other
+        return [
+            n if n.token and len(owners[n.token]) == 1 else replace(n, token="")
+            for n in selected.values()
+        ]
+
     async def create(self, name: str, ports: str) -> tuple[Node, str, str]:
         payload = {"name": name, "assigned_ports": ports, "auto_forward": self.auto_forward}
         if self.reseller_id:
@@ -315,11 +402,19 @@ class Gateway:
         body = await self._request("POST", "/nodes", payload)
         if not isinstance(body, dict):
             raise Uncertain("Missing node response.")
-        node = Node.parse(body.get("node"))
+        key = self.headers["Authorization"].removeprefix("Bearer ")
+        node = Node.parse(body.get("node"), exclude_key=key)
         if (node.name and node.name != name) or node.ports != port_set(ports):
             raise Uncertain("Returned allocation does not match the request.")
         command = body.get("install_command")
-        return node, ipv4(body.get("public_ip")) or node.ip, command if isinstance(command, str) else ""
+        if not isinstance(command, str) or key in command:
+            command = ""
+        explicit = node.token or node_token(body.get("node_token"), key)
+        embedded = install_token(command, key)
+        if explicit and embedded and explicit != embedded:
+            # Conflicting secrets must never reach a recipient.
+            command, explicit, embedded = "", "", ""
+        return replace(node, token=explicit or embedded), ipv4(body.get("public_ip")) or node.ip, command
 
     async def delete(self, node_id: str | int) -> None:
         await self._request("POST", "/nodes/delete", {"node_id": node_id})

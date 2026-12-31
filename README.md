@@ -22,9 +22,19 @@ Run these commands in your existing `zenx-ip-bot` directory. Keep the existing `
 
 ```sh
 git pull --ff-only origin main
-docker compose up -d --build
-docker compose logs --tail=50 bot
+docker compose up -d --build bot
+docker compose logs --tail=50 -f bot
 ```
+
+**The first startup after this update automatically sends a private dashboard message to each eligible existing lease holder.** The bot checks both server memberships and matches the stored node ID, name and ports against the gateway. It skips the main node, unassigned nodes and expired leases. The message costs no invites and leaves the IP, ports and expiry unchanged. No new `.env` settings are needed.
+
+Look for `Dashboard delivery complete` in the logs. It shows the number of messages with a token, messages with instructions only and skipped deliveries. Press Ctrl+C to stop viewing logs while the bot keeps running. Successful deliveries are recorded by lease ID so restarts do not send them again. If a member had DMs disabled, they can enable them and use `/dashboard` in a DM to the bot.
+
+## Dashboard login for members
+
+Open the [ZenX IP dashboard](https://zenx-ip.vampirenodes.in/), select **Node / Reseller** and paste the **node token** from your private setup message. Keep it private. You can send `/dashboard` in a DM to the bot to retrieve your own active lease's login again. No reinstall is needed.
+
+If the gateway hides the token, use the value after `--token` in your original private install command or ask staff for help. The bot stores delivery status in SQLite and keeps node tokens out of the database, staff channel and logs.
 
 ## Install on your VPS
 
@@ -111,11 +121,11 @@ Choose **Assign IPv4**, **Add ports**, **Renew** or **Decline**. Check your invi
 
 For example, a member with 4 verified invites gets exactly 20 ports. When their total reaches 5, one extra pair brings them to 22 ports. With 9 total invites, they can renew all 22 ports for another 28 days. Redeeming the same five invites twice is blocked. If the initial total is already 9, the first assignment still costs only 4. The remaining 5 can be used later.
 
-The recipient receives a private DM with the IPv4, ports, expiry and install command. They run it on their Linux VPS. Keep it private because it includes a node token. For an administrator assigning their own IP, the bot uses a private Discord response. A blocked DM normally stops a new assignment before the API call. If delivery fails after creation, use **Connect** in the gateway dashboard and send the private command to the correct recipient. Check `/leases` first to avoid duplicates.
+The recipient receives a private DM with the IPv4, ports, expiry, dashboard link, node login details and install command. They run the command on their Linux VPS. Keep it private because it includes a node token. For an administrator assigning their own IP, the bot uses a private Discord response. A blocked DM normally stops a new assignment before the API call. If delivery fails after creation, use **Connect** in the gateway dashboard and send the private command to the correct recipient. Check `/leases` first to avoid duplicates.
 
 ## Server commands
 
-All commands work only on the configured server except `/req`, which is DM-only. The bot checks permissions again on button clicks and form submission.
+The commands below work only on the configured IPv4 server. Members use `/req` and `/dashboard` in DMs only. The bot checks permissions again on button clicks and form submission.
 
 | Command | Who can run it | Purpose |
 | --- | --- | --- |
